@@ -38,16 +38,26 @@ not promote the `url` field into a human link. GitHub accepts its browser `url`/
 REST `url` separately, deriving the API endpoint from the repository and PR number only when the
 provider did not return one.
 
+## The Azure description limit
+
+Azure DevOps refuses a pull-request description longer than 4000 characters, whatever the
+markdown. `git_external(verb="pr_create")` sends a longer body cut at the last `\n## ` section boundary that
+fits beside the note "Corpo completo no primeiro comentário deste PR." (raw cut when none fits),
+then posts the whole body as the PR's first thread with `az devops invoke --area git --resource
+pullRequestThreads` (`status` closed), the argv built in the module. A failed thread is a
+`git-pr-azure-comment-failed` finding in the payload; the PR stands.
+
 ## Selection and provider route
 
-Read `.agents/quenching/bin/cq specs config --json` and the `origin` URL before
+Read `specs_read(verb="config")` and the `origin` URL before
 choosing a provider. A GitHub route requires a GitHub host and `gh repo view`; an Azure route
-requires a DevOps host and the `az` CLI's detected project/repository context. A host mismatch,
+requires a DevOps host and the organization, project and repository the `origin` URL names. Under an
+SSH alias the host names no provider, and the config's `provider` stands for it. A host mismatch,
 unknown backend or unauthenticated CLI is a refusal with its cause.
 
 The selector is resolved in this order:
 
-1. `spec:<id>` reads `.agents/quenching/bin/cq specs status --spec <id> --json` and uses its recorded PR number/URL.
+1. `spec:<id>` reads `specs_read(verb="status", spec=<id>)` and uses its recorded PR number/URL.
 2. A provider URL or numeric PR id is sent to the configured provider.
 3. No argument reads the PR for the current branch; Azure lists active PRs by source branch.
 
@@ -72,13 +82,15 @@ state and never reduce it to a boolean green value.
 
 ## Azure DevOps collection
 
-Use `az repos pr show --id <id> --detect true --output json` for an explicit id and
-`az repos pr list --source-branch <branch> --status active --detect true --output json` for the
-current branch. Preserve the returned pull request id, URL, source/target refs, status, reviewers,
+Take the organization, project and repository from the `origin` URL (`v3/<org>/<project>/<repo>` or
+`<org>/<project>/_git/<repo>`), with `<org-url>` as `https://dev.azure.com/<org>`. `--detect` answers from the machine's default organization under an SSH alias, so pass the explicit org.
+Use `az repos pr show --id <id> --organization "<org-url>" --output json` for an explicit id and
+`az repos pr list --source-branch <branch> --status active --organization "<org-url>"
+--project "<project>" --repository "<repo>" --output json` for the current branch. Preserve the returned pull request id, URL, source/target refs, status, reviewers,
 merge status and policy/status rows. Normalize the identity as `id`, `webUrl` and `apiUrl`: use
 `repository.webUrl/pullrequest/pullRequestId` for the Link para revisão and keep the response's
 `url` as the API URL. Collect threads through the read-only
-`az devops invoke --area git --resource pullRequestThreads` route using the project, repository and
+`az devops invoke --area git --resource pullRequestThreads --organization "<org-url>"` route using the project, repository and
 pull request ids returned by the PR object. Count non-terminal thread statuses and report any
 pagination or provider truncation.
 

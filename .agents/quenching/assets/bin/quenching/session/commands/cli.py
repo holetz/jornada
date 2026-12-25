@@ -64,6 +64,7 @@ from quenching.session.commands.context import cmd_context
 from quenching.session.commands.cost import cmd_cost
 from quenching.session.commands.digest import cmd_digest
 from quenching.session.commands.live import cmd_live
+from quenching.session.commands.memory import cmd_memory
 from quenching.session.commands.read import cmd_list
 
 
@@ -72,12 +73,14 @@ def add_subcommands(sub: argparse._SubParsersAction) -> argparse._SubParsersActi
     sp = sub.add_parser("list", help="every command a session ran, with its tool-call span")
     sp.add_argument("transcript", nargs="?",
                     help="path to a .jsonl transcript, or a session id; "
-                         "default: the most recent session for this cwd")
+                         "default: the most recent session for this cwd, never above its repository")
     sp.add_argument("--json", action="store_true", help="machine-readable output")
     sp.set_defaults(func=cmd_list)
 
     dg = sub.add_parser("digest", help="one command's evidence: counts, redundant reads, corrections")
-    dg.add_argument("transcript", nargs="?", help="path to a .jsonl transcript, or a session id")
+    dg.add_argument("transcript", nargs="?", help="path to a .jsonl transcript, or a session id; "
+                                                 "default: the running session, else the most recent "
+                                                 "one for this cwd, never above its repository")
     dg.add_argument("--command", help="digest only this command (default: all of them)")
     dg.add_argument("--json", action="store_true", help="machine-readable output")
     dg.add_argument("--max-quote", type=int, default=200, metavar="N",
@@ -89,7 +92,7 @@ def add_subcommands(sub: argparse._SubParsersAction) -> argparse._SubParsersActi
     co = sub.add_parser("cost", help="what a session's subagents spent, per agent type, model and window")
     co.add_argument("transcript", nargs="?",
                     help="path to a .jsonl transcript, a session id, or a subagents/ directory; "
-                         "default: the most recent session for this cwd")
+                         "default: the most recent session for this cwd, never above its repository")
     scope = co.add_mutually_exclusive_group()
     scope.add_argument("--descendants-of", metavar="AGENT_ID",
                        help="count only agents launched, directly or not, by this agent (parentAgentId)")
@@ -97,24 +100,43 @@ def add_subcommands(sub: argparse._SubParsersAction) -> argparse._SubParsersActi
                        help="count only agents that have a parentAgentId (launched by a subagent)")
     scope.add_argument("--latest-orchestrator", action="store_true",
                        help="count only the descendants of the most recently started orchestrator "
-                            "(they run one at a time): the window is resolved here, no clock needed")
+                            "(they run one at a time); the window is resolved here, no clock needed")
     scope.add_argument("--self", dest="self_marker", metavar="MARKER",
                        help="count only the descendants of the calling orchestrator: the subagent "
-                            "transcript whose latest call carries `session cost --self MARKER`")
+                            "transcript whose latest `session cost` call carries MARKER; on OpenCode, "
+                            "with the caller's session id as transcript, that session's descendants")
     co.add_argument("--since", metavar="ISO8601",
                     help="count only requests at or after this instant (an orchestrator's own window "
                          "when several share the session)")
+    co.add_argument("--opencode-db", metavar="PATH",
+                    help="measure an OpenCode session tree from this database (default: QUENCHING_OPENCODE_DB, "
+                         "else the XDG data dir); a `ses_…` id or OPENCODE_SESSION_ID picks OpenCode too")
+    co.add_argument("--copilot-home", metavar="PATH",
+                    help="measure a GitHub Copilot session from this client home (default: "
+                         "QUENCHING_COPILOT_HOME, COPILOT_HOME, then ~/.copilot); the running client's "
+                         "home selects it too")
+    co.add_argument("--usd", action="store_true",
+                    help="add each row's list-price estimate from quenching's price table")
     co.add_argument("--json", action="store_true", help="machine-readable output")
     co.set_defaults(func=cmd_cost)
-    ca = sub.add_parser("cache", help="the prompt cache Claude Code and OpenCode delivered, in one shape")
-    ca.add_argument("--harness", choices=("all", "claude", "opencode"), default="all",
+    ca = sub.add_parser("cache", help="the prompt cache the harnesses delivered, in one shape")
+    ca.add_argument("--harness", choices=("all", "claude", "opencode", "copilot"), default="all",
                     help="which store to read (default: every store present)")
     where = ca.add_mutually_exclusive_group()
     where.add_argument("--directory", metavar="PATH", help="project to measure (default: this cwd)")
     where.add_argument("--all", action="store_true", help="every project in each store")
     ca.add_argument("--opencode-db", metavar="PATH",
                     help="OpenCode database (default: QUENCHING_OPENCODE_DB, else the XDG data dir)")
+    ca.add_argument("--copilot-home", metavar="PATH",
+                    help="GitHub Copilot client home (default: QUENCHING_COPILOT_HOME, COPILOT_HOME, "
+                         "then ~/.copilot)")
     ca.add_argument("--since", metavar="ISO8601", help="count only requests at or after this instant")
+    ca.add_argument("--session", metavar="ID", help="count only this session's requests (its id)")
+    ca.add_argument("--usd", action="store_true",
+                    help="add each row's list-price estimate from quenching's price table")
+    ca.add_argument("--inflow", action="store_true",
+                    help="instead of cache rows: what entered the context by origin and how much was re-read")
+    ca.add_argument("--top", type=int, default=15, metavar="N", help="origins listed by --inflow (default 15)")
     ca.add_argument("--json", action="store_true", help="machine-readable output")
     ca.set_defaults(func=cmd_cache)
     cx = sub.add_parser("context", help="measure a live transcript's context and role budget")
@@ -123,15 +145,19 @@ def add_subcommands(sub: argparse._SubParsersAction) -> argparse._SubParsersActi
     who = cx.add_mutually_exclusive_group()
     who.add_argument("--agent", metavar="AGENT_ID", help="select this session's subagent transcript; on OpenCode, the child session id")
     who.add_argument("--self", dest="self_marker", metavar="MARKER",
-                     help="select the caller's own transcript: the one whose latest call carries "
-                          "`session context --self MARKER`")
+                     help="select the caller's own transcript: the one whose latest "
+                          "`session context` call carries MARKER")
     cx.add_argument("--json", action="store_true", help="machine-readable output")
     cx.set_defaults(func=cmd_context)
     lv = sub.add_parser("live", help="live sessions and sub-agents, fixed fields only")
     lv.add_argument("--cwd", metavar="PATH",
-                    help="keep only sessions inside this repository's worktrees")
+                    help="keep only sessions inside this repository's worktrees; default: every "
+                         "session. The pending question of another repository is omitted")
     lv.add_argument("--json", action="store_true", help="machine-readable output")
     lv.set_defaults(func=cmd_live)
+    me = sub.add_parser("memory", help="the project memory folder of this repository, and whether it is proven its own")
+    me.add_argument("--json", action="store_true", help="machine-readable output")
+    me.set_defaults(func=cmd_memory)
     return sub
 
 
@@ -142,6 +168,7 @@ DISPATCH: dict = {
     "cache": cmd_cache,
     "context": cmd_context,
     "live": cmd_live,
+    "memory": cmd_memory,
 }
 
 

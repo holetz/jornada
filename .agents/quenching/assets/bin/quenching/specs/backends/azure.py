@@ -8,11 +8,15 @@ import os
 import re
 import tempfile
 import time
+from urllib.parse import unquote
 
+from quenching.common.cache import cache_path
 from quenching.common.git import COMMAND_TIMEOUT_S, _git
-from quenching.common.config import CONFIG_FILE, find_repo_root
+from quenching.common.config import config_name, config_name_for, find_repo_root
 from quenching.common.io import write_text
-from quenching.common.leak import guard_store_write
+from quenching.common.leak import guard_store_write, shown_error
+from quenching.common.output import shell_line
+from quenching.common.remote import azure_org, azure_target, host_provider, remote_host, without_credentials
 from quenching.common.tools import spawn_argv
 from quenching.specs.backends.base import (BackendRefusal, SpecBackend, parse_retry_after,
                                            read_only_refusal, transport_read_only)
@@ -22,6 +26,7 @@ from quenching.specs import store
 from quenching.specs.config import (AZ_DEFAULT_DISCOVERY_TAG, announce_unproved, load_config,
                                     resolve_work_item_type)
 from quenching.specs.parse.deps import deps_of
+from quenching.specs.parse.records import record_of
 from quenching.specs.parse import (FIELD_KEYS, PHASES, board_state_of,
                                    carry_forward_fields, declared_tags, derive_info,
                                    derive_labels, strip_frontmatter_keys, tags_outside_catalog)
@@ -92,10 +97,8 @@ def azure_cache_path(org: str, project: str) -> str:
 
     Keyed by org and project so two projects in one org never see each other's answers."""
     import hashlib
-    base = os.environ.get("XDG_CACHE_HOME") or os.path.join(
-        os.path.expanduser("~"), ".cache")
     key = hashlib.sha256(f"{org}\n{project}".encode()).hexdigest()[:16]
-    return os.path.join(base, "quenching", "azure", f"{key}.json")
+    return cache_path("azure", f"{key}.json")
 
 
 def azure_cache_read(org: str, project: str) -> dict:
@@ -207,7 +210,7 @@ def _az_run(cwd: str, *argv: str, stdin: str | None = None) -> tuple[int, str, s
     for attempt in range(1, max_attempts + 1):
         try:
             out = subprocess.run(spawn_argv(["az", *argv, "--only-show-errors"]), capture_output=True,
-                                 text=True, timeout=COMMAND_TIMEOUT_S, cwd=cwd, input=stdin,
+                                 text=True, encoding="utf-8", errors="replace", timeout=COMMAND_TIMEOUT_S, cwd=cwd, input=stdin,
                                  env=env)
             code, stdout, stderr = out.returncode, out.stdout, out.stderr
         except FileNotFoundError as e:
@@ -236,9 +239,9 @@ def _az_said(stdout: str, stderr: str) -> str:
         line = line.strip()
         if not line:
             continue
-        return line[6:].strip() if line.upper().startswith("ERROR:") else line
+        return shown_error(line[6:].strip() if line.upper().startswith("ERROR:") else line)
     head = next((ln.strip() for ln in (stdout or "").splitlines() if ln.strip()), "")
-    return head or "az failed without saying why"
+    return shown_error(head) or "az failed without saying why"
 
 
 def az_refusal(action: str, code: int, stdout: str, stderr: str) -> dict:
@@ -295,23 +298,15 @@ def az_refusal(action: str, code: int, stdout: str, stderr: str) -> dict:
     }
 
 
-def resolve_azure_project(cwd: str) -> tuple[tuple[str, str], dict]:
-    """`(organization, project)` for this checkout, or a refusal.
+# The refusal of `resolve_azure_project` that only the person can settle. `boards_gate` lets code be
+# published under it: no Boards is read or written, and the publication reports it.
+AZ_DESTINATION_CONFLICT = "sp-az-destination-conflict"
+_GUID_RE = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
-    ASK `az` FOR ITS OWN DEFAULTS, the same reasoning `resolve_github_repo` applies to `gh`:
-    the answer that matters is the one the CLI will actually use, and a human who ran
-    `az devops configure --defaults organization=… project=…` has already stated it in the
-    place `az` reads. Deriving it from a git remote instead would be a guess dressed as an
-    answer — an Azure DevOps remote URL carries an organization and a REPOSITORY, and the
-    repository is not the project.
 
-    Never guesses. Missing defaults are a refusal naming the exact command that sets them,
-    because a wrong answer here does not fail — it reads and writes somebody else's board."""
-    declared, refusal = store.declared_store(cwd)
-    if refusal:
-        return ("", ""), refusal
-    if "azure" in declared:
-        return (declared["azure"]["organization"], declared["azure"]["project"]), {}
+def _machine_defaults(cwd: str) -> tuple[tuple[str, str], dict]:
+    """`(organization, project)` as `az devops configure` holds them on this machine, each empty
+    when unset. A local read: `az` answers it from its own configuration file."""
     code, out, err = _az_run(cwd, "devops", "configure", "--list")
     if code != 0:
         return ("", ""), az_refusal("resolving the organization and project", code, out, err)
@@ -320,7 +315,114 @@ def resolve_azure_project(cwd: str) -> tuple[tuple[str, str], dict]:
         key, sep, value = line.partition("=")
         if sep:
             defaults[key.strip().lower()] = value.strip()
-    org, project = defaults.get("organization", ""), defaults.get("project", "")
+    return (defaults.get("organization", ""), defaults.get("project", "")), {}
+
+
+def _project_name(cwd: str, org: str, project: str) -> tuple[str, dict]:
+    """The NAME of `project`, which a default or a URL may hold as a GUID.
+
+    `--project` routing accepts either, but `azure_query_wiql`'s `[System.TeamProject] = '<value>'`
+    compares against the field's own text value, which is always the name; a GUID there answers
+    `sp-az-api-error` ("not found in hierarchy") on every listing.
+
+    CACHED, because this answer does not change, and the call to ask costs 0,5s of `az` startup on
+    every process. The cache is keyed on the RAW value, so a changed default is a different key
+    and resolves again."""
+    cached = azure_cache_read(org, project).get("projectName")
+    if cached:
+        return cached, {}
+    code, out, err = _az_run(cwd, "devops", "project", "show", "--project", project,
+                             "--org", org, "--output", "json")
+    if code != 0:
+        return "", az_refusal("resolving the project's name", code, out, err)
+    try:
+        name = json.loads(out or "null").get("name") or project
+    except json.JSONDecodeError:
+        name = project
+    azure_cache_write(org, project, projectName=name)
+    return name, {}
+
+
+def _destination_conflict(cwd: str, origin: tuple[str, str], default: tuple[str, str]) -> dict:
+    """The refusal when `origin` and the machine's default name different Boards: both
+    destinations, and the two keys with the values that settle it for each."""
+    def keys(org: str, project: str) -> str:
+        return (f"`specs.store.azure.organization`: {json.dumps(org, ensure_ascii=False)} and "
+                f"`specs.store.azure.project`: {json.dumps(project, ensure_ascii=False)}")
+    org, project = default[0] or origin[0], default[1] or origin[1]
+    unset = " and ".join(n for n, v in zip(("organization", "project"), default) if not v)
+    return {
+        "code": AZ_DESTINATION_CONFLICT, "exit": 2,
+        "origin": {"organization": origin[0], "project": origin[1]},
+        "machineDefault": {"organization": default[0] or None, "project": default[1] or None},
+        "message": f"two Azure Boards fit this repository: `origin` names {origin[0]}, project "
+                   f"'{origin[1]}', and the default of `az devops configure` on this machine is "
+                   f"{org}, project '{project}'"
+                   + (f" (it sets no {unset}; that part repeats `origin`)" if unset else "")
+                   + f". Declare the right one in {config_name_for(cwd)}. To use `origin`: "
+                   f"{keys(*origin)}. To use the machine's default: {keys(org, project)}. "
+                   "Nothing was read from or written to Azure Boards",
+    }
+
+
+def _project_of_origin(cwd: str, org: str, project: str) -> tuple[tuple[str, str], dict]:
+    """`(organization, project)` of an Azure `origin`, refused when a default this machine sets
+    names another one: that default used to decide, so following `origin` in silence would move
+    the cards, and a known id would address somebody else's item."""
+    (default_org, default_project), refusal = _machine_defaults(cwd)
+    if refusal:
+        return ("", ""), refusal
+    default_org, default_project = azure_org(default_org), unquote(default_project)
+    same = default_project.casefold() == project.casefold()
+    named = ""
+    if not same and _GUID_RE.fullmatch(default_project):
+        default_project, refusal = _project_name(cwd, default_org or org, default_project)
+        named = default_project
+    elif not same and default_project and _GUID_RE.fullmatch(project):
+        project, refusal = _project_name(cwd, org, project)
+        named = project
+    if refusal:
+        return ("", ""), {**refusal, "message": refusal["message"] + "; declaring "
+                          "`specs.store.azure.organization` and `specs.store.azure.project` "
+                          "settles it without that lookup"}
+    if any(theirs and theirs.casefold() != ours.casefold()
+           for theirs, ours in ((default_org, org), (default_project, project))):
+        return ("", ""), _destination_conflict(cwd, (org, project), (default_org, default_project))
+    if not named:
+        named, refusal = _project_name(cwd, org, project)
+    return ((org, named), {}) if not refusal else (("", ""), refusal)
+
+
+def resolve_azure_project(cwd: str) -> tuple[tuple[str, str], dict]:
+    """`(organization, project)` for this checkout, or a refusal.
+
+    Three sources, in order: the pair `specs.store.azure` declares, alone; the organization and
+    project an Azure `origin` names, as long as no default of `az devops configure` contradicts
+    them (`_project_of_origin`); and, only when `origin` is not Azure (Boards beside GitHub code),
+    those defaults.
+
+    Never guesses. An Azure `origin` that names no project is a refusal, and missing defaults are
+    a refusal naming the exact command that sets them, because a wrong answer here does not fail:
+    it reads and writes somebody else's board."""
+    declared, refusal = store.declared_store(cwd)
+    if refusal:
+        return ("", ""), refusal
+    if "azure" in declared:
+        return (declared["azure"]["organization"], declared["azure"]["project"]), {}
+    remote = _git(cwd, "remote", "get-url", "origin").strip()
+    target = azure_target(remote)
+    if target:
+        return _project_of_origin(cwd, *target[:2])
+    if host_provider(remote_host(remote)) == "azure-boards":
+        return ("", ""), {
+            "code": "sp-az-no-project", "exit": 2, "missing": "organization and project",
+            "message": f"origin ({without_credentials(remote)}) is on Azure DevOps but names no "
+                       "organization and project; declare `specs.store.azure.organization` and "
+                       "`specs.store.azure.project`; no spec was read or written",
+        }
+    (org, project), refusal = _machine_defaults(cwd)
+    if refusal:
+        return ("", ""), refusal
     if not org or not project:
         missing = " and ".join(n for n, v in (("organization", org), ("project", project))
                                if not v)
@@ -330,31 +432,52 @@ def resolve_azure_project(cwd: str) -> tuple[tuple[str, str], dict]:
                        f"`az devops configure --defaults organization=https://dev.azure.com/"
                        f"<org> project=<project>`; no spec was read or written",
         }
-    # RESOLVED TO ITS NAME, never left as whatever `az devops configure` happens to hold.
-    # Measured (task 6.3): a human's default is legitimately a project GUID — `--project`
-    # routing accepts either — but `azure_query_wiql`'s `[System.TeamProject] = '<value>'`
-    # compares against the field's own text value, which is always the NAME; a GUID there
-    # answers `sp-az-api-error` ("not found in hierarchy") on every listing.
-    #
-    # CACHED, because this answer does not change. A project is renamed about as often as it
-    # is created, and the call to ask cost 0,5s of `az` startup on EVERY process — measured
-    # 2026-08-06 on a real organization, whose configured default is itself a GUID, which is exactly
-    # the case a local shape test cannot shortcut. The cache is keyed on the RAW default, so
-    # a human who runs `az devops configure --defaults project=…` is followed rather than
-    # ignored: a changed default is a different key and resolves again.
-    cached = azure_cache_read(org, project).get("projectName")
-    if cached:
-        return (org, cached), {}
-    code, out, err = _az_run(cwd, "devops", "project", "show", "--project", project,
-                             "--org", org, "--output", "json")
-    if code != 0:
-        return ("", ""), az_refusal("resolving the project's name", code, out, err)
-    try:
-        name = json.loads(out or "null").get("name") or project
-    except json.JSONDecodeError:
-        name = project
-    azure_cache_write(org, project, projectName=name)
-    return (org, name), {}
+    name, refusal = _project_name(cwd, org, project)
+    return ((org, name), {}) if not refusal else (("", ""), refusal)
+
+
+# The remedy every publication gate names. `--allow-no-subscriptions` because an Azure DevOps
+# identity often holds no Azure subscription, and a bare `az login` then ends without a usable
+# account. The person runs it in their own terminal: a device code is never relayed by an agent.
+AZ_LOGIN_REMEDY = ("run `az login --allow-no-subscriptions` yourself, in your own terminal, and "
+                   "try again; no device code is ever started or relayed for you")
+# What `az rest` says when the Entra token is missing, expired or revoked, or when the service
+# answers 401: none of it carries the `az login` fragment `AZ_STDERR_SIGNALS` matches.
+_AZ_TOKEN_SIGNALS = ("aadsts", "401", "unauthorized", "please run", "token", "credential")
+
+
+def azure_boards_preflight(cwd: str) -> dict:
+    """`{}` when this identity holds an Azure DevOps token that READS the resolved project's
+    Boards, else an exit-2 refusal — asked before anything is published.
+
+    The branch push authenticates through git's credential manager and the card through `az`,
+    so a push can land and the card write after it answer 401: a published branch with no spec
+    record and no PR. One `az rest` GET (the area root, a few hundred bytes) proves both halves
+    at once — the token for `AZ_DEVOPS_RESOURCE_ID`, the audience every `az rest` here uses, and
+    read access to the project the cards are written to — for about half a second. Read-only:
+    `_az_run` admits a GET under the read-only transport and repeats it on a transient error."""
+    (org, project), refusal = resolve_azure_project(cwd)
+    if refusal:
+        return refusal
+    from urllib.parse import quote
+    uri = (f"{org.rstrip('/')}/{quote(project)}/_apis/wit/classificationnodes/areas"
+           "?$depth=0&api-version=7.1")
+    code, out, err = _az_run(cwd, "rest", "--method", "get", "--uri", uri,
+                             "--resource", AZ_DEVOPS_RESOURCE_ID)
+    if code == 0:
+        return {}
+    action = f"reading the Azure Boards of {project!r} before publishing"
+    found = az_refusal(action, code, out, err)
+    text = f"{err or ''}\n{out or ''}".lower()
+    if found["code"] in ("sp-az-unauthenticated", "sp-az-api-error") and (
+            found["code"] == "sp-az-unauthenticated" or any(s in text for s in _AZ_TOKEN_SIGNALS)):
+        found.update(code="sp-az-unauthenticated", remedy=AZ_LOGIN_REMEDY,
+                     message=f"Azure Boards of {project!r} is not reachable with this identity, "
+                             f"so nothing was published — {AZ_LOGIN_REMEDY}; az said: "
+                             f"{found.get('az', '')}")
+    else:
+        found["message"] = f"{found['message']}; nothing was published"
+    return found
 
 
 def azure_query_wiql(project: str, area_path: str | None, discovery_tag: str | None) -> str:
@@ -393,6 +516,9 @@ def azure_native_fields(fm: dict, discovery_tag: str | None,
     reserved name that somehow reached the document cannot be written back as if the spec had
     declared it.
 
+    The assignee answers `""` for an explicit empty (clear it) and None for silence: a write
+    that never mentioned the key must leave the person where they are.
+
     THE DICT IS THE ONLY FORM. A sibling rendering these as `--fields KEY=VALUE` pairs
     survived this file for one task after `_apply_native_fields` was deleted, exercised by
     nothing but its own selftest — the spelling of a transport with no callers left. The
@@ -416,7 +542,7 @@ def azure_native_fields(fm: dict, discovery_tag: str | None,
         if value:
             fields[ref] = value
     assignee = fm.get("assignee")
-    return fields, (str(assignee) if assignee else None)
+    return fields, (str(assignee) if assignee is not None else None)
 
 
 def azure_comparable_fields(fields: dict) -> dict:
@@ -609,6 +735,32 @@ def azure_artifact_url(kind: str, project_id: str, repo_id: str, value: str) -> 
 # and is a second, independent requirement — read back and confirmed via `--expand relations`
 # on the same probe.
 AZURE_ARTIFACT_LINK_NAME = {"branch": "Branch", "commit": "Fixed in Commit"}
+
+
+# The failures of a create that leave unknown whether the item was born: no id came back.
+AZ_CREATE_UNKNOWN_CODES = frozenset({"sp-az-timeout", "sp-az-empty-response",
+                                     "sp-az-bad-response"})
+# A 5xx by number or by the name `az` prints in its place: the service broke while answering, so
+# it may have created the item first. A 429 or a 4xx turned the request down.
+_AZ_SERVER_ERROR_RE = re.compile(
+    r"\b5\d\d\b|internal ?server ?error|bad ?gateway|service ?unavailable|gateway ?time-?out",
+    re.IGNORECASE)
+
+
+# What `az` prints when the connection broke: the request may have arrived.
+_AZ_TRANSPORT_RE = re.compile(
+    r"connection (?:aborted|reset|refused|error|broken)|max retries exceeded|timed ?out"
+    r"|failed to establish|remote end closed|remote ?disconnected|unexpected eof|eof occurred"
+    r"|name resolution|network is unreachable",
+    re.IGNORECASE)
+
+
+def azure_create_outcome_unknown(err: dict) -> bool:
+    """Whether a refused create leaves unknown if the item was born."""
+    return err.get("code") in AZ_CREATE_UNKNOWN_CODES or (
+        err.get("code") == "sp-az-api-error"
+        and bool(_AZ_SERVER_ERROR_RE.search(str(err.get("az") or ""))
+                 or _AZ_TRANSPORT_RE.search(str(err.get("az") or ""))))
 
 
 class AzureBoardsBackend(SpecBackend):
@@ -1080,6 +1232,26 @@ class AzureBoardsBackend(SpecBackend):
             info["_azure_rev"] = self._revs[item_id]
         return info, {}
 
+    def _title_wiql(self, title: str) -> str:
+        project, wanted = (value.replace("'", "''") for value in (self.project, title))
+        return ("SELECT [System.Id], [System.CreatedDate] FROM workitems WHERE "
+                f"[System.TeamProject] = '{project}' AND [System.Title] = '{wanted}'")
+
+    def find_created(self, title: str, since) -> list[int]:
+        """The work items with exactly this title created from `since` on. The query narrows by
+        day, the only precision it takes; the time is compared here."""
+        found = self._az("looking for a work item by its title", "query", "--project",
+                         self.project, "--wiql", f"{self._title_wiql(title)} AND "
+                         f"[System.CreatedDate] >= '{since:%Y-%m-%d}'", expect="array") or []
+        floor = f"{since:%Y-%m-%dT%H:%M:%S}"
+        return [int(row["id"]) for row in found
+                if str((row.get("fields") or {}).get("System.CreatedDate") or "") >= floor]
+
+    def find_command(self, title: str) -> str:
+        """The command a person runs to look for that work item."""
+        return shell_line(["az", "boards", "query", "--org", self.org, "--project",
+                           self.project, "--wiql", self._title_wiql(title)])
+
     def write_spec(self, info: dict, text: str) -> None:
         announce_unproved(self.name)
         text = guard_store_write(text, self.cwd, info.get("text"), BackendRefusal)
@@ -1107,6 +1279,8 @@ class AzureBoardsBackend(SpecBackend):
                    "System.Description": hybrid_wrap(chunks[0][0], fmt="div")}
         if self.area_path:
             desired["System.AreaPath"] = self.area_path
+        # The static `azurePlacement.iterationPath` alone: the per-iteration mirror left with the
+        # iterations (spec 2613), so a leftover `iteration:` maps to nothing.
         if self.iteration_path:
             desired["System.IterationPath"] = self.iteration_path
         # CARRIED FORWARD, not read off `fresh` alone: `strip_frontmatter_keys` means an
@@ -1144,6 +1318,12 @@ class AzureBoardsBackend(SpecBackend):
             if self.parent_id else None
         ops = azure_patch_body(self._raw.get(item_id, {}), desired, markdown=True,
                                parent=parent)
+        # A field leaves the item by `remove`, which the API refuses on one that is not there.
+        # Asked of `info` too: a read served by the sync cache never fills `_raw`.
+        held = self._raw.get(item_id, {}).get("System.AssignedTo") \
+            or info["frontmatter"].get("assignee")
+        if assignee == "" and held:
+            ops.append({"op": "remove", "path": "/fields/System.AssignedTo"})
         # PREDECESSOR LINKS ride the document's own patch, so the `rev` test below guards both
         # and the write stays all-or-nothing. Read only when `dependsOn` really changed (an
         # internal diff against the pre-write `info`), so every other write pays no extra call.
@@ -1177,8 +1357,8 @@ class AzureBoardsBackend(SpecBackend):
         backend already reads back, so the alternative would be `$expand=relations` on every
         load; comparing the document to itself is what makes one attempt per real change cost
         nothing on every OTHER write."""
-        old_branch = (old_info["frontmatter"].get("branch") or {}).get("work")
-        new_branch = (fresh["frontmatter"].get("branch") or {}).get("work")
+        old_branch = record_of(old_info, "branch").get("work")
+        new_branch = record_of(fresh, "branch").get("work")
         if new_branch and new_branch != old_branch:
             self._link_artifact(item_id, "branch", new_branch)
         old_subjects = {t.get("id"): t.get("subject") for t in old_info["tasks"]}
@@ -1250,20 +1430,6 @@ class AzureBoardsBackend(SpecBackend):
         # own `github` sibling type-checks against.
         type_name = resolve_work_item_type({"workItemTypes": self.types},
                                            fresh["frontmatter"].get("workItemType"))
-        argv = ["work-item", "create", "--project", self.project,
-               "--type", type_name, f"--title={title}"]
-        if self.area_path:
-            argv += ["--area", self.area_path]
-        if self.iteration_path:
-            argv += ["--iteration", self.iteration_path]
-        # THE DOCUMENT DOES NOT TRAVEL ON THE CREATE CALL, and that is what makes a spec
-        # born in `Markdown` rather than converted by whichever later write first happens to
-        # touch its text. The format op only rides alongside a `System.Description` op —
-        # measured: a patch carrying the format alone answers `400 The type changed without
-        # a value` — so the description has to be IN the patch for the item to ever leave
-        # `html`. It costs no extra call: the placement patch below was being sent anyway.
-        item = self._az("creating a work item", *argv)
-        item_id = int((item or {}).get("id") or 0)
         # ONE PATCH for everything the creation could not carry. The item was born this
         # instant, so `current` is `{}` by construction and every op below is genuinely new —
         # and the parent needs no read to know it is unlinked, which is the one place
@@ -1293,14 +1459,61 @@ class AzureBoardsBackend(SpecBackend):
         parent = (self.parent_id, self._work_item_url(self.parent_id)) \
             if self.parent_id else None
         ops = azure_patch_body({}, desired, markdown=True, parent=parent)
+        # Everything above, and this ceiling, refuses BEFORE the create: no item is left behind.
+        self._guard_ceiling("creating a work item", ops)
+        argv = ["work-item", "create", "--project", self.project,
+               "--type", type_name, f"--title={title}"]
+        if self.area_path:
+            argv += ["--area", self.area_path]
+        if self.iteration_path:
+            argv += ["--iteration", self.iteration_path]
+        # THE DOCUMENT DOES NOT TRAVEL ON THE CREATE CALL, and that is what makes a spec
+        # born in `Markdown` rather than converted by whichever later write first happens to
+        # touch its text. The format op only rides alongside a `System.Description` op —
+        # measured: a patch carrying the format alone answers `400 The type changed without
+        # a value` — so the description has to be IN the patch for the item to ever leave
+        # `html`. It costs no extra call: the placement patch below was being sent anyway.
+        try:
+            item = self._az("creating a work item", *argv)
+            item_id = int((item or {}).get("id") or 0)
+            if not item_id:
+                raise BackendRefusal({"code": "sp-az-bad-response", "exit": 2,
+                                      "action": "creating a work item",
+                                      "message": "`az` answered the create with no work item "
+                                                 "id, so the item MAY already exist"})
+        except BackendRefusal as refusal:
+            if azure_create_outcome_unknown(refusal.err):
+                refusal.err.update(createUnknown=True, cause=refusal.err.get("message"))
+                said = refusal.err.get("az")
+                refusal.err["message"] = (
+                    f"`az` did not return the id of the work item it was asked to create, so the "
+                    f"item MAY already exist — look for the title '{title}' on the board before "
+                    f"running `cq specs new` again, and delete the new item if it is there"
+                    + (f"; az said: {said}" if said else ""))
+            raise
+        url = f"{self.org.rstrip('/')}/{self.project}/_workitems/edit/{item_id}"
+        self.created_item = item_id            # for a caller that must list what now exists
         # A new item has no relations to read: every wanted predecessor is an add.
         ops += azure_predecessor_ops([], azure_predecessor_ids(fresh["frontmatter"], item_id,
                                                               composition_ids(fresh)),
                                      self._work_item_url)
-        if ops:
+        try:
             self._az_patch(f"writing the new work item {item_id}", item_id, ops)
+        except BackendRefusal as refusal:
+            # The item EXISTS. A refusal that hid its id invites a blind retry of `new`, which
+            # duplicates it, and so does one that says nothing was written.
+            failed = refusal.err.get("message", "a step failed").replace(
+                "nothing was written", "the spec's text did not reach the item")
+            refusal.err.update({
+                "cause": failed,
+                "item": item_id, "url": url,
+                "message": f"{failed} — work item {item_id} "
+                           f"({url}) was ALREADY created; delete it on the board before "
+                           f"running `cq specs new` again",
+            })
+            raise
         self._invalidate()
-        return f"{self.org.rstrip('/')}/{self.project}/_workitems/edit/{item_id}"
+        return url
 
     def _work_item_url(self, item_id: int) -> str:
         """The REST identity of one work item — what a `/relations/-` op must carry.
@@ -1343,8 +1556,8 @@ class AzureBoardsBackend(SpecBackend):
             raise BackendRefusal({
                 "code": "sp-az-no-team", "exit": 2,
                 "message": "backend 'azure-boards' needs `team` declared in "
-                           f"{CONFIG_FILE}'s `azurePlacement` to resolve the board's column "
-                           "field — a board belongs to a team, and this tool never guesses "
+                           f"{config_name_for(self.cwd)}'s `azurePlacement` to resolve the "
+                           "board's column field — a board belongs to a team, and this tool never guesses "
                            "which one. No spec was read or written",
             })
         listing = self._az_raw("listing the team's boards", "devops", "invoke",
@@ -1396,6 +1609,21 @@ class AzureBoardsBackend(SpecBackend):
         self._invalidate()
         return f"{self.org.rstrip('/')}/{self.project}/_workitems/edit/{item_id}"
 
+    @staticmethod
+    def _guard_ceiling(action: str, ops: list[dict]) -> None:
+        """Refuse a value over the field's measured limit."""
+        for op in ops:
+            value = op.get("value")
+            if isinstance(value, str) and len(value) > AZ_DESCRIPTION_MAX:
+                raise BackendRefusal({
+                    "code": "sp-az-description-too-large", "exit": 2, "action": action,
+                    "size": len(value), "max": AZ_DESCRIPTION_MAX, "op": op["path"],
+                    "message": f"the value for {op['path']} is {len(value)} characters and "
+                               f"the field holds {AZ_DESCRIPTION_MAX} (measured: `az` "
+                               f"answers TF401262 above it) — shorten a section while "
+                               f"{action}; nothing was written",
+                })
+
     def _az_patch(self, action: str, item_id: int, ops: list[dict], rev: int | None = None):
         """One work item, one JSON patch — the whole write in a single `az` process.
 
@@ -1419,17 +1647,7 @@ class AzureBoardsBackend(SpecBackend):
         atomicity — a rejected op takes the document edit down with it — on the condition
         that a human is told WHICH one; a patch of eight ops that fails without saying is
         worse to diagnose than the four separate writes it replaced."""
-        for op in ops:
-            value = op.get("value")
-            if isinstance(value, str) and len(value) > AZ_DESCRIPTION_MAX:
-                raise BackendRefusal({
-                    "code": "sp-az-description-too-large", "exit": 2, "action": action,
-                    "size": len(value), "max": AZ_DESCRIPTION_MAX, "op": op["path"],
-                    "message": f"the value for {op['path']} is {len(value)} characters and "
-                               f"the field holds {AZ_DESCRIPTION_MAX} (measured: `az` "
-                               f"answers TF401262 above it) — shorten a section while "
-                               f"{action}; nothing was written",
-                })
+        self._guard_ceiling(action, ops)
         # COMPARE-AND-SWAP: a leading `test /rev` op makes the server refuse the whole patch
         # when the item moved on after it was read. Never sent for creations or links, which
         # have no revision they could be stale against.
@@ -1445,13 +1663,19 @@ class AzureBoardsBackend(SpecBackend):
                 self.cwd, "rest", "--method", "PATCH", "--uri", uri,
                 "--resource", AZ_DEVOPS_RESOURCE_ID,
                 "--headers", "Content-Type=application/json-patch+json",
-                "--body", f"@{path}")
+                "--body", f"@{path}", "--output", "json")
             if code != 0:
                 if rev is not None and azure_is_stale_error(out, err):
                     raise BackendRefusal(azure_stale_write_refusal(item_id, rev, action))
                 raise BackendRefusal(az_refusal(action, code, out, err))
+            if not (out or "").strip():
+                raise BackendRefusal({
+                    "code": "sp-az-empty-response", "exit": 2, "action": action,
+                    "message": f"`az rest` exited 0 while {action} but printed nothing, so "
+                               f"whether the write landed is UNKNOWN — re-read the work item "
+                               f"before writing again"})
             try:
-                return json.loads(out or "null")
+                return json.loads(out)
             except json.JSONDecodeError as e:
                 raise BackendRefusal({
                     "code": "sp-az-bad-response", "exit": 2, "action": action,
@@ -1550,7 +1774,7 @@ def open_azure_backend(root: str) -> tuple[SpecBackend | None, dict]:
         return None, {
             "code": "sp-az-no-states", "exit": 2, "config": cfg["path"],
             "message": "backend 'azure-boards' needs the phase-to-state mapping declared in "
-                       f"{CONFIG_FILE} — add "
+                       f"{config_name(cfg['path'])} — add "
                        '`"azureStates": {"plans": "<your active state>", "archive": '
                        '"<your closed state>"}`; an Azure Boards state is defined by the '
                        "project's process, so this tool never guesses it. No spec was read "
@@ -1561,7 +1785,7 @@ def open_azure_backend(root: str) -> tuple[SpecBackend | None, dict]:
         return None, {
             "code": "sp-az-no-area", "exit": 2, "config": cfg["path"],
             "message": "backend 'azure-boards' needs `areaPath` declared in "
-                       f"{CONFIG_FILE}'s `azurePlacement` — add "
+                       f"{config_name(cfg['path'])}'s `azurePlacement` — add "
                        '`"azurePlacement": {"areaPath": "<Project>\\\\<Area>\\\\<Sub-area>"}`; '
                        "an Azure Boards area is defined by the project, and a guessed default "
                        "does not fail loudly — it writes to the wrong part of somebody else's "

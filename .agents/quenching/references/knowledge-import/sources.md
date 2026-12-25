@@ -43,9 +43,9 @@ one decision), not by page. Heuristics:
 
 - One **rule / convention**, or a **decision with alternatives** → a `standards/` unit
   (unproven in the target's code ⇒ `authority: background`; there is no separate decision home).
-- One **explanation / concept / term** → a `knowledge/` unit (+ a glossary entry if it names a
+- One **explanation / concept / term** → a `concepts/` unit (+ a glossary entry if it names a
   repo-specific term).
-- One **fact about a named external tool/lib/regulation** → a `reference/` unit.
+- One **fact about a named external tool/lib/regulation** → an `external/` unit.
 - One **how-to / procedure** → a `how-to/` unit.
 - **Data objects** (systems/schemas/tables) → `catalog/` units in the catalog path shape.
 
@@ -107,7 +107,7 @@ the reading was, and that costs a sentence in the body rather than a second key 
 2. **Against the existing bundle.** Before minting, look for the doc that already covers this
    unit — in this order:
 
-   1. **Exact, by origin.** `grep -rn 'source_uri: <the unit's URI>' knowledge/`. A hit is a doc
+   1. **Exact, by origin.** `grep -rn 'source_uri: <the unit's URI>' docs/`. A hit is a doc
       minted from *this very unit* — on an earlier run, or earlier in this one when a previous
       slice already minted it. Two **overlapping seeds** are not this case: they carry different
       URIs, so this lookup can never match them.
@@ -143,7 +143,7 @@ For a large source, one `Task` sub-agent per **source slice** (a folder, a URL g
 returns **compact unit candidates** — `{home, type, path, one-line, source-anchor}`, never
 full bodies. The orchestrator merges the candidate lists, runs the cross-slice dedup above,
 and builds the single plan. Extraction/executor sub-agents may run on a **cheap model/effort**.
-See the model policy in [README.md §model-policy](.agents/quenching/README.md#model-policy).
+See the model policy in [README.md §Model policy](.agents/quenching/README.md#model-policy).
 
 <!-- rationale -->
 

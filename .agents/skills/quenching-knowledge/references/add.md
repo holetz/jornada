@@ -7,9 +7,9 @@ allowed-tools: Bash(cq:*), Bash(cq.cmd:*), Read, Grep, Glob, Write, Edit, AskUse
 **Input**: `$ARGUMENTS` (the piece of information to file — a standard, catalog table, announcement, external asset, …).
 
 Files one new piece of knowledge into the canonical OKF bundle so it lands in the right home
-with a complete stamp. Assumes the bundle already exists (run `/quenching-knowledge align` first if not).
+with a complete stamp. Assumes the bundle already exists (run `/quenching-align knowledge` first if not).
 The routing table and procedure are in [knowledge-add/homes.md](.agents/quenching/references/knowledge-add/homes.md). The home boundaries, `type`
-vocabulary, and conformance rules are shared with `/quenching-knowledge align`
+vocabulary, and conformance rules are shared with `/quenching-align knowledge`
 (`.agents/quenching/references/knowledge-align/taxonomy.md`,
 `.agents/quenching/references/knowledge-align/conformance.md`).
 
@@ -18,22 +18,22 @@ vocabulary, and conformance rules are shared with `/quenching-knowledge align`
 - **One concept per file; the path is the identity.** The folder carries the subject, so the
   filename does not repeat it (`naming/columns.md`, not `naming/naming-columns.md`).
   Kebab-case, no accents. If the subject already holds a **cluster** of siblings, file the new
-  concept **inside that subfolder** (`code/symbol-naming/enums.md`), never as a `symbol-naming-*`
-  flat file — extend the folder the aligner would have folded.
+  concept **inside that subfolder** (`code/symbol-naming/enums.md`) rather than a `symbol-naming-*`
+  flat file.
 - **English slug on technical homes; identifier slugs verbatim.** The file slug is canonical
   English on `standards/`·`vision/`·`documentation/`·`external/` (as are
   folder names, frontmatter keys, and enum values). **Exception:** an identifier-derived name is
   verbatim — a catalog `<schema>`/`<table>` mirrors the real object, `external/repositories/<repo>`
   the real repo. Body prose may be the repo's language.
-- **`type` mandatory; `resource` derived, never invented.** For a standard, `resource` is the
+- **`type` mandatory; `resource` derived.** For a standard, `resource` is the
   **glob set** naming what the doc governs — comma-separated, `*`/`**` only, repo-root-relative;
   for catalog/external, the asset URI. Empty is disallowed, and so is self-pointing
   (`resource-self`) — except a bundle-level aggregate like `glossary.md`. A glob says
   *what this doc governs* and is what the staleness check reads; a `file:line` says only where a
   rule was written, and rots on the next insertion above it.
 - **Anti-fabrication.** A standard that is **not yet proven** in the code enters as
-  `authority: background` (a proposal), never `authority: current`. Never invent evidence.
-- **MERGE, never clobber.** If the target file exists, fill missing keys, preserve filled and
+  `authority: background` (a proposal), and evidence is observed.
+- **MERGE.** If the target file exists, fill missing keys, preserve filled and
   third-party ones.
 - **Keep the listing honest.** Every insert updates the folder's `index.md`.
 - **Feed the glossary.** A capture that introduces a repo-specific term ends by adding its entry
@@ -69,7 +69,7 @@ written without overwriting filled content.
 ### 5. Update the folder's `index.md`
 Add a bullet-link with the doc's `description` (`* [<title>](<rel-path>.md) — <description>`).
 For `standards/**`, the layer index's **Current docs** tables are a DERIVED zone — run
-`.agents/quenching/bin/cq knowledge listing --write` to regenerate only what is between `<!-- BEGIN GENERATED -->` /
+`knowledge_write(verb="listing", write=true)` to regenerate only what is between `<!-- BEGIN GENERATED -->` /
 `<!-- END GENERATED -->` from disk (`--check` proves it fresh); never hand-edit inside the
 markers. Never add frontmatter to an `index.md`. **Done when:** every touched
 index lists the new file and remains frontmatter-free.

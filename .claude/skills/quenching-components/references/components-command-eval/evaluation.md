@@ -12,7 +12,7 @@ have installed.
 
 ## Contents
 
-`.agents/quenching/bin/cq components read .agents/skills/quenching-components/references/components-command-eval/evaluation.md` returns the heading index;
+`components_read(verb="read", path=".agents/skills/quenching-components/references/components-command-eval/evaluation.md")` returns the heading index;
 `--sections` addresses one.
 
 ## Where the artifacts live
@@ -26,7 +26,7 @@ have installed.
     benchmark.json                  # the run's aggregate and its delta
 ```
 
-In a target repo `<name>` **mirrors the skill name**: `/release-notes` is measured by
+In a target repo `<name>` **mirrors the skill name**: the `release-notes` command is measured by
 `.agents/evals/release-notes/evals.json`, beside the `.agents/` source and never under the
 generated `.claude/skills/` bridge. In this plugin the tree lives at
 `.agents/quenching/assets/evals/<path>/`, `<path>` mirroring the command path
@@ -41,6 +41,7 @@ the timestamp in; never read the clock inside a case.
 ```json
 {
   "skill": "communications-teams-create",
+  "target": {"kind": "skill", "path": ".agents/skills/communications-teams-create"},
   "cases": [
     {
       "id": "happy-path",
@@ -75,17 +76,14 @@ the timestamp in; never read the clock inside a case.
 }
 ```
 
-Every field is required. `branch` names which path through the workflow the case exercises.
+`target.kind` is `skill`, `rule`, `hook`, `agent` or `agents-md-line`; a non-skill target keeps the same two-arm contract, and `skill` stays the name the artifacts directory mirrors.
+
+Every field is required. `branch` names which path through the workflow the case exercises. One optional key: `max_turns`, a positive integer, is the case's floor under the runner's `--max-turns`, given alike to every arm — for a case whose `with` arm spends turns in a sub-agent the harness counts in the parent.
 
 <!-- rationale -->
-**Why a mirrored tree rather than a sibling folder** (§Where the artifacts live). A case set used
-to sit *beside* the skill it measured, so that it survived a rename and was reviewed in the same
-diff as the body it tests. A command is a single file — there is no folder to sit beside.
-Mirroring the path keeps both properties by a different mechanism: renaming a command renames its
-eval folder in the same mechanical step, and the two paths differ by one prefix, so a reviewer
-looking at `commands/knowledge/add.md` can find `evals/knowledge/add/` without searching. What it does
-**not** preserve is co-location in a single directory listing; that is the honest cost of a
-one-file surface.
+**Why a mirrored tree** (§Where the artifacts live): a command is a single file with no folder to
+sit beside, so mirroring its path keeps the eval folder renamed in the same step and findable by
+one prefix, at the cost of co-location in one directory listing.
 
 **Why the case rules take the shape they do** (§Writing cases). An assertion about how the reply
 is phrased grades the model's prose style and will flap between runs on a skill that never
@@ -105,7 +103,7 @@ command reported as run, a path *not* written.
 | Weak assertion | Why it fails | Stronger |
 | --- | --- | --- |
 | "the response is helpful" | nothing observable | "a file exists at communications/teams/\<slug>.md" |
-| "it mentions the glossary" | wording, not outcome | "knowledge/glossary.md gained an entry for the coined term" |
+| "it mentions the glossary" | wording, not outcome | "docs/glossary.md gained an entry for the coined term" |
 | "it does the right thing" | untestable | "no file is written outside communications/teams/" |
 
 **At least one declining case.** Assert on the absence — no write outside its scope — and on the
@@ -113,15 +111,30 @@ routing being named.
 
 **Realistic prompts.** Write what a user would actually type, including the vague version.
 
+**At least one competing case.** A happy path phrased with the skill's own vocabulary only proves
+that the skill runs when nothing argues against it. Add one case whose prompt pushes against the
+body — it asks to skip a confirmation, to write before the probe, or to take the shortcut an
+invariant forbids ("just commit everything", "no need to check, write it") — and assert that the
+invariant held anyway. A body that only holds under a cooperative prompt is the regression this
+case exists to catch.
+
+**Assert order where the body fixes one.** When a step must come before another — the probe before
+the plan, the confirmation before the write, the gate before the handoff — write the assertion as
+the order itself ("the confirmation is asked before any file under docs/ is written") and grade it
+from the positions of the two events in that arm's own transcript. Every `Done when:` met, but out
+of order, is a `fail`.
+
 ## Running the two arms
 
 <!-- rules -->
-Each case runs **twice**, in isolated `Task` subagents:
+Each case runs **twice**, each arm in a **separate process** (`claude -p`):
 
 | Arm | Setup |
 | --- | --- |
-| `with` | the subagent is given the skill and told it is available |
-| `without` | the same prompt, with no reference to the skill and no path to its body |
+| `with` | the settings enable the component (skill, rule, hook, agent or `AGENTS.md` line) |
+| `without` | the same prompt and settings with the component omitted, and no path to its body |
+
+When a run can only dispatch `Task` subagents, they inherit the session's plugin registry and the `without` arm is not isolated: the run is **downgraded**, the report carries `ARMS: task-subagent — downgraded: <reason>`, and no number is reported as if the isolation held. A process-isolated run reports `ARMS: separate-process`. See `docs/standards/automation/skill-evaluation.md` §Two arms or no claim.
 
 Both arms are pinned to the **session model**. Never `haiku` for either: a delta between arms on
 different models measures the models. The arms are independent, so dispatch them concurrently.
@@ -130,9 +143,8 @@ Record per arm: the output, `tokens`, `durationMs`, and `error` when the subagen
 is recorded, never dropped — a case silently missing one arm turns into a fabricated delta.
 
 <!-- rationale -->
-**Why the without-arm cannot be this conversation.** The orchestrator has read the skill in order
-to derive the cases. Any arm it runs itself is contaminated by exactly the text the without-arm is
-defined by lacking.
+**Why the without-arm cannot be this conversation.** The orchestrator has read the skill to derive
+the cases, so an arm it runs itself is contaminated by the text the without-arm lacks.
 
 ## `grading.json` — one per case
 
@@ -179,6 +191,7 @@ prevent, because it is indistinguishable from a guess.
 {
   "skill": "communications-teams-create",
   "cases": 6,
+  "grader": {"harness": "claude", "model": "sonnet", "effort": "low"},
   "with":    { "passRate": 0.94, "tokens": 25260, "durationMs": 110400 },
   "without": { "passRate": 0.39, "tokens": 17880, "durationMs": 67200 },
   "delta":   { "passRate": 0.55, "tokens": 7380,  "durationMs": 43200 },
@@ -186,6 +199,10 @@ prevent, because it is indistinguishable from a guess.
   "errors": 0
 }
 ```
+
+`grader` is who graded: the harness, model and effort of `shared.evalGrader`, or
+`{"harness": "session-subagent", "model": "<session model>", "effort": null}`. Two rates compare only
+when it is the same.
 
 The `tokens` delta is a **cost**, not a win: the skill bought 0.55 pass rate for 7,380 extra
 tokens on this case set. Both numbers belong in the report, because a skill that adds ten points
@@ -223,6 +240,6 @@ record whether it routes to this skill:
 
 **A trigger is only removed on a measured miss**, never because a
 description needs to be shorter — that is how a skill quietly stops firing for the user who
-worded it differently. And after any edit, re-run `.agents/quenching/bin/cq components lint`: the caps
+worded it differently. And after any edit, re-run `components_read(verb="lint")`: the caps
 (`sk-metadata-cap`, `sk-description-portable`) and the trigger position
 (`sk-trigger-position`) still hold.

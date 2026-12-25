@@ -3,9 +3,10 @@
 Moved verbatim out of the pre-refactor specs script."""
 from __future__ import annotations
 
-from quenching.common.leak import guard_store_write
+from quenching.common.leak import guard_store_name, guard_store_write
 from quenching.specs.backends.base import (BackendRefusal, SpecBackend, artifact_owner,
                                            check_artifact)
+from quenching.specs.parse.epics import presentation_level
 from quenching.specs.parse import PHASES, derive_info, derive_labels, resolve_one
 
 
@@ -51,6 +52,7 @@ class MemoryBackend(SpecBackend):
                     "records": derive_labels(info),
                     "epic": info["frontmatter"].get("epic"),
                     "workItemType": info["frontmatter"].get("workItemType"),
+                    "level": presentation_level(info),
                 })
             rows.append(descriptor)
         return sorted(rows, key=lambda r: (PHASES.index(r["phase"]), r["id"]))
@@ -105,6 +107,8 @@ class MemoryBackend(SpecBackend):
 
     def write_artifact(self, spec_id: str | int | None, name: str, text: str) -> str:
         owner = self._owner(spec_id)
+        if (owner, name) not in self.artifacts:
+            guard_store_name(name, None, BackendRefusal)
         check_artifact(name, text)
         self.artifacts[(owner, name)] = guard_store_write(
             text, None, self.artifacts.get((owner, name)), BackendRefusal)

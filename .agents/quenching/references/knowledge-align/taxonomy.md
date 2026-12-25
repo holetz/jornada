@@ -1,23 +1,23 @@
 # Canonical taxonomy — the tree, homes, `type` vocabulary, boundaries
 
-The single source of the tree `/quenching-knowledge align` installs and `/quenching-knowledge add` files into. Every repo
+The single source of the tree `/quenching-align knowledge` installs and `/quenching-knowledge add` files into. Every repo
 **converges to this same tree of identical names**; a variant name is a non-convergence smell
 (→ [migration.md](.agents/quenching/references/knowledge-align/migration.md)).
 
 ## Contents
 
-`.agents/quenching/bin/cq components read <this file>` returns the heading index; `--sections` addresses one.
+`components_read(verb="read", path=<this file>)` returns the heading index; `sections=["§X"]` addresses one.
 
 ## The canonical tree (locked)
 
 ```
-knowledge/                     # OKF bundle root
+docs/                          # OKF bundle root
   index.md                     # ONLY index.md with frontmatter — okf_version: "0.2" + home listing
   glossary.md                  # the repo's A–Z term lookup — bundle-root file, not inside a home
   standards/                   # "how WE do it" (current) — a conformant sub-bundle
     index.md                   # reserved listing + DERIVED "Current docs" tables (BEGIN/END GENERATED)
     AGENTS.md                  # thin agent-facing pointer (auto-loaded; harness file, not a concept)
-    agents/ architecture/ code/ naming/ data-modeling/ ci-cd/ workflows/ mlops/ quality/ platform/
+    agents/ architecture/ code/ naming/ data-modeling/ ci-cd/ workflows/ quality/ platform/
                                #   each: index.md + one standard per file (type: standard)
                                #   agents/ = how we INSTRUCT agents, not agent definitions
   catalog/                     # our data — <system>/{index.md, access.md} · <catalog>/<schema>.md · <schema>/<table>.md
@@ -51,7 +51,7 @@ knowledge/                     # OKF bundle root
 | `external/` | `external` | `tools/`·`libraries/`·`regulations/` |
 | `external/regulations/` (extracts) | `sidecar` | one per binary |
 
-Reserved `index.md` carries **no** `type`; `AGENTS.md` (and legacy `AGENTS.md`) is exempt. `log.md` is
+Reserved `index.md` carries **no** `type`; `AGENTS.md` (and legacy `CLAUDE.md`) is exempt. `log.md` is
 reserved too but **retired** — the tree above no longer grows one, and nothing checks one that
 survived an earlier alignment. The v0.2 `Attested Computation` type lives under `concepts/` (or a
 subject subfolder of it) and is the one fixed type outside the per-home table, because a
@@ -81,8 +81,7 @@ computation is generic knowledge with an executable contract, not a home of its 
   rules included. **Declared divergence from OKF v0.2**, which names this home `explanation/`: the
   name is the one readers outside engineering look for (2026-11-04), and `explanation/` is now a
   retired home name `okf-legacy-home` reports. They are homes
-  at the bundle root, not subfolders of a wrapper. The Zensical input is the generated bounded
-  `site-source/` sibling; the complete bundle is never its `docs_dir`. `reference/`
+  at the bundle root, not subfolders of a wrapper. `reference/`
   is deliberately NOT among them — it is a retired home name that `okf-legacy-home` still claims.
   Boundary: a published-site page → the fitting quadrant; internal team understanding →
   `concepts/`; a current contract → `standards/`; a notice already sent to an audience →
@@ -105,7 +104,7 @@ computation is generic knowledge with an executable contract, not a home of its 
   `standards/` and leaves. Ships **one fixed file** — the bundle-root `glossary.md`, the repo's
   A–Z term lookup (a flat, alphabetically sorted bullet list in the same syntax every `index.md`
   uses — the one deliberate exception to "one concept per file", and the one place an
-  unlinked entry is a valid permanent state). `/quenching-knowledge align` installs the seed.
+  unlinked entry is a valid permanent state). `/quenching-align knowledge` installs the seed.
 - **`external/`** — external facts we consume (`type: external`, usually
   `authority: background`); a regulation's PDF lives here via a **sidecar**, while *our*
   implementation of it lives in `standards/`.

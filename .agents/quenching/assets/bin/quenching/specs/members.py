@@ -7,28 +7,140 @@ either repository's `.git`. A store that cannot be read makes its keys `unreadab
 `missing`: a network failure is not a defect of the epic."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import re
-import subprocess
+import sys
+import threading
+import time
 
+from quenching.common.git import unattended
+from quenching.common.cache import cache_path
 from quenching.common.config import find_repo_root
 from quenching.specs.backends.base import BackendRefusal
-from quenching.specs.backends.git import DEFAULT_REMOTE, GIT_TIMEOUT_S, NO_FETCH_ENV, GitBackend
+from quenching.specs.backends.git import NO_FETCH_ENV, GitBackend
+from quenching.specs.backends.git import origin_url as _origin_url
 from quenching.specs.parse.epics import local_key, split_ref
 
-# `<owner>/<repo>[.git][/]` at the end of a URL, after `/` or the scp-like `:`.
-_TAIL_RE = re.compile(r"(?P<sep>[/:])(?P<owner>[^/:]+)/(?P<repo>[^/]+?)(?P<git>\.git)?/?$")
+# `<owner>/<repo>[.git][/]` at the end of a URL, after `/` or the scp-like `:`; a local-path
+# remote on Windows (`C:\stores\owner\repo.git`) separates with `\`.
+_TAIL_RE = re.compile(
+    r"(?P<sep>[/:\\])(?P<owner>[^/:\\]+)(?P<mid>[/\\])(?P<repo>[^/\\]+?)(?P<git>\.git)?[/\\]?$")
 
 _FOREIGN: dict[str, GitBackend] = {}
+# True in a long-lived server that renews the foreign stores itself (`hold`, `renew`).
+_RENEWED = False
+_SIGNATURES: dict[str, tuple] = {}  # url -> the signature last taken, so a check runs no git
+_OPENED: dict | None = None     # url -> signature of each store read under `recording`
+# A renewal still running after this, over a mirror older than STALE_SECONDS, answers `unreadable`.
+OVERDUE_SECONDS = 25.0
+STALE_SECONDS = 60.0
+_USED: set[str] = set()          # the stores an answer needed since the last renewal
+_STARTED: dict[str, float] = {}  # url -> when its last renewal started
+_FETCHED: dict[str, float] = {}  # url -> when its mirror was last brought up to date
+_RUNNING: set[str] = set()
+_clock = time.monotonic
+
+
+def fetching_off() -> bool:
+    return os.environ.get(NO_FETCH_ENV, "") not in ("", "0")
+
+
+def hold() -> None:
+    """From now on a foreign store already read is never fetched by a read: `renew` does it when
+    the person asks, and one that stands refused answers `unreadable`."""
+    global _RENEWED
+    _RENEWED = True
+
+
+def used(urls) -> None:
+    """An answer needed these stores: the next renewal takes them."""
+    _USED.update(url for url in urls if url in _FOREIGN)
+
+
+def _spawn(work) -> threading.Thread:
+    thread = threading.Thread(target=work, daemon=True, name="quenching-members-fetch")
+    thread.start()
+    return thread
+
+
+def renew(spawn=_spawn) -> None:
+    """Fetch every store an answer needed since the last renewal, each on its own thread so a remote
+    that hangs holds only itself, and wait at most `OVERDUE_SECONDS` for them all."""
+    started, until = [], _clock() + OVERDUE_SECONDS
+    for url, store in list(_FOREIGN.items()):
+        # one whose first read is running fetches on its own
+        if store.fetch_on_read or url in _RUNNING or url not in _USED:
+            continue
+        _USED.discard(url)
+        _STARTED[url] = _clock()
+        _RUNNING.add(url)
+        started.append(spawn(lambda url=url, store=store: _renew(url, store)))
+    for thread in filter(None, started):
+        thread.join(max(0.0, until - _clock()))
+
+
+def _renew(url: str, store: GitBackend) -> None:
+    try:
+        if not fetching_off():
+            with unattended():
+                store.refresh_remote()
+        _FETCHED[url] = _clock()
+        _sign(url, store)    # also without a fetch: another process may have moved the mirror
+    except Exception as exc:  # noqa: BLE001 — a failure keeps what is held
+        print(f"cq portal serve: refresh failed: {type(exc).__name__}: {exc}", file=sys.__stderr__)
+    finally:
+        _RUNNING.discard(url)
+
+
+def _overdue(url: str) -> bool:
+    if url not in _RUNNING or _clock() - _STARTED[url] < OVERDUE_SECONDS:
+        return False
+    fetched = _FETCHED.get(url)
+    return fetched is None or _clock() - fetched >= STALE_SECONDS
+
+
+def _sign(url: str, store: GitBackend) -> tuple:
+    _SIGNATURES[url] = signature = store.index_signature()
+    return signature
+
+
+def foreign_signature(url: str) -> tuple | None:
+    """What a read of the foreign store at `url` depends on; None when it is not open. A store
+    this process renews answers the signature of its last renewal or read, without running git."""
+    store = _FOREIGN.get(url)
+    if store is None:
+        return None
+    if _overdue(url):
+        return ("overdue",)
+    if not store.fetch_on_read and url in _SIGNATURES:
+        return _SIGNATURES[url]
+    try:
+        return _sign(url, store)
+    except BackendRefusal as refused:
+        return (refused.err.get("code"),)
+
+
+@contextlib.contextmanager
+def recording():
+    """Collect `{url: signature}` of the foreign stores read inside, each signature taken BEFORE
+    the read, so a renewal in between never pairs an old answer with a new signature."""
+    global _OPENED
+    held, _OPENED = _OPENED, {}
+    try:
+        yield _OPENED
+    finally:
+        _OPENED = held
+
+
+def _record(url: str, signature: tuple) -> None:
+    if _OPENED is not None:
+        _OPENED.setdefault(url, signature)
 
 
 def origin_url(root: str | None) -> str | None:
-    repo = find_repo_root(root or os.getcwd())
-    run = subprocess.run(["git", "-C", repo, "remote", "get-url", DEFAULT_REMOTE],
-                         capture_output=True, text=True, timeout=GIT_TIMEOUT_S, check=False) \
-        if os.path.isdir(repo) else None
-    return (run.stdout.strip() or None) if run is not None and run.returncode == 0 else None
+    return _origin_url(find_repo_root(root or os.getcwd()))
 
 
 def own_repo(url: str | None) -> str | None:
@@ -44,7 +156,8 @@ def sibling_url(url: str | None, repo: str) -> str | None:
     if own_repo(url) is None:
         return None
     m = _TAIL_RE.search(url)
-    return f"{url[:m.start()]}{m.group('sep')}{repo}{m.group('git') or ''}"
+    swapped = repo.replace("/", m.group("mid"))
+    return f"{url[:m.start()]}{m.group('sep')}{swapped}{m.group('git') or ''}"
 
 
 _STORE_BACKENDS = ("git", "memory")
@@ -52,9 +165,8 @@ _STORE_BACKENDS = ("git", "memory")
 
 def _foreign(root: str, url: str) -> GitBackend:
     if url not in _FOREIGN:
-        base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
         digest = hashlib.sha256(url.encode()).hexdigest()[:32]
-        mirror = os.path.join(base, "quenching", "mirrors", f"{digest}.git")
+        mirror = cache_path("mirrors", f"{digest}.git")
         _FOREIGN[url] = GitBackend(root, mirror_dir=mirror, remote_url=url)
     return _FOREIGN[url]
 
@@ -80,7 +192,7 @@ def read_members(backend, keys, root: str | None = None) -> tuple[dict, set[str]
     if local:
         got = backend.read_specs(sorted(set(local.values())))
         members.update({key: got.get(bare) for key, bare in local.items()})
-    no_fetch = os.environ.get(NO_FETCH_ENV, "") not in ("", "0")
+    no_fetch = fetching_off()
     for repo, wanted in foreign.items():
         target = sibling_url(url, repo)
         # A tracker backend resolves nothing: its foreign members are unreadable by contract.
@@ -88,13 +200,29 @@ def read_members(backend, keys, root: str | None = None) -> tuple[dict, set[str]
             target = None
         store = _foreign(find_repo_root(root or os.getcwd()), target) if target else None
         got = None
-        if store is not None and not (no_fetch and not store.has_local_ref()):
+        if store is not None:
+            # A renewal that failed leaves the old mirror behind: it is not read as good.
+            late = _overdue(target)
+            refused_before = _RENEWED and (late or store.read_refusal)
             try:
-                got = store.read_specs(sorted(set(wanted.values())))
-            except BackendRefusal:
-                # A failed fetch still counts as fresh to this instance, which would then read
-                # an empty mirror as "missing": the next read starts from a new one.
-                _FOREIGN.pop(target, None)
+                if _OPENED is not None:
+                    _record(target, ("overdue",) if late else _sign(target, store))
+                if not (refused_before or no_fetch and not store.has_local_ref()):
+                    got = store.read_specs(sorted(set(wanted.values())))
+            except BackendRefusal as refused:
+                _record(target, (refused.err.get("code"),))
+                if _RENEWED:        # kept, so only the renewal goes to the network again
+                    store.read_refusal = refused.err
+                    _sign(target, store)
+                else:
+                    # A failed fetch still counts as fresh to this instance, which would then
+                    # read an empty mirror as "missing": the next read starts from a new one.
+                    _FOREIGN.pop(target, None)
+            if _RENEWED:
+                store.fetch_on_read = False
+                if store._fetched_at is not None:       # a first read that fetched
+                    _FETCHED.setdefault(target, _clock())
+                used([target])
         if got is None:
             unreadable.update(wanted)
         members.update({key: (got or {}).get(spec_id) for key, spec_id in wanted.items()})

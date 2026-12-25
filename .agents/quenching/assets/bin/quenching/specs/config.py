@@ -8,13 +8,20 @@ from __future__ import annotations
 import os
 import sys
 
-from quenching.common.config import (CONFIG_FILE, LEGACY_CONFIG_FILE,
+from quenching.common.config import (CONFIG_FILE, LEGACY_CONFIG_FILE, config_name,
                                      detect_provider as _common_detect_provider,
                                      find_repo_root as _common_find_repo_root,
                                      infer_base_branch,
-                                     load_config as load_envelope, namespace)
+                                     load_config as load_envelope, namespace, origin_remote,
+                                     posix_path)
 from quenching.common.git import _git
-from quenching.common.remote import remote_host as _remote_host
+from quenching.common.remote import declared_provider, host_provider, remote_host as _remote_host
+from quenching.specs.areas import read_areas
+from quenching.specs.iterations import iterations_leftover, read_milestones, with_elements
+from quenching.specs.forecast import read_flow
+from quenching.specs.roles import read_role_policy
+from quenching.specs.service import read_policy
+from quenching.specs.directory import read_directory
 from quenching.specs.parse.spec import PHASE_DIRS, PHASES
 
 
@@ -71,13 +78,20 @@ def root_too_high_message(root: str) -> str:
 CONFIG_KEYS = ("backend", "worktreeSetup", "sharedPaths", "azureStates",
                "hooks", "profiles",
                "azurePlacement", "azureColumns", "subjects", "tagCatalog",
-               "workItemTypes")
+               "workItemTypes", "people", "teams", "areas", "milestones",
+               "classesOfService", "flow", "rolePolicy", "okrs", "projects")
 BACKENDS = ("github", "azure-boards", "git")
 # The specs-axis keys the `git` store's branch `quenching.json` may declare. With `"backend":
 # "git"`, each one present on the branch replaces the same key from `.agents/quenching.json`;
 # what describes the code tree stays in `.agents/quenching.json`.
 BRANCH_CONFIG_KEYS = ("subjects", "tagCatalog", "workItemTypes", "azurePlacement",
-                      "azureColumns", "azureStates", "artifactLanguage", "card", "cardAt")
+                      "azureColumns", "azureStates", "artifactLanguage", "card", "cardAt",
+                      "people", "teams", "areas", "milestones", "classesOfService",
+                      "flow", "rolePolicy", "okrs", "projects")
+# Specs-axis keys quenching removed and no longer reads (spec 2613: `iterations`). Copied from the
+# store branch like the keys above so `doctor` can warn `sp-iterations-removed`; nothing else
+# reads them, and `unknown_leaves` leaves them to that warning.
+REMOVED_KEYS = ("iterations",)
 # `azurePlacement`'s recognised sub-keys. Only `areaPath` is required, and its absence is a
 # REFUSAL rather than a default — the same argument `azureStates` already carries, applied to
 # where a spec is born rather than what state it reads as. `open_azure_backend` is where that
@@ -88,15 +102,6 @@ AZURE_PLACEMENT_KEYS = ("areaPath", "workItemType", "discoveryTag", "team",
 # so it defaults rather than refuses; configurable only to resolve a collision with a tag the project already uses.
 AZ_DEFAULT_DISCOVERY_TAG = "quenching-spec"
 DEFAULT_BACKEND = None
-# These two default to `None` in `load_config`'s own return — never
-# to the literal "develop"/"main" below. The base-inference chain
-# (`infer_base_branch`) must tell "declared" from "not declared" to know whether it may
-# skip `origin/HEAD`; baking the default into `load_config` would erase that distinction
-# for every repo that never opted into the develop/main flow. Callers that need an actual
-# branch name once a value IS missing — `cq specs release` among them — apply these two
-# constants themselves, at the point of use.
-DEFAULT_INTEGRATION_BRANCH = "develop"
-DEFAULT_RELEASE_BRANCH = "main"
 # `azureStates` has NO default, and that is the decision rather than an omission. GitHub's
 # open/closed is universal, so `github` needs no such key; an Azure Boards state is defined
 # by the project's PROCESS — Basic says To Do/Doing/Done, Agile says New/Active/Resolved/
@@ -169,12 +174,7 @@ def detect_provider(root: str) -> tuple[str | None, str | None]:
     if not remote:
         return _common_detect_provider(root)
     host = _remote_host(remote)
-    if host == "github.com" or host.endswith(".github.com"):
-        return "github", host
-    if (host == "dev.azure.com" or host.endswith(".dev.azure.com")
-            or host == "visualstudio.com" or host.endswith(".visualstudio.com")):
-        return "azure-boards", host
-    return None, host
+    return host_provider(host), host
 
 
 def _read_backend(out: dict, obj: dict, values: dict, root: str) -> None:
@@ -188,7 +188,12 @@ def _read_backend(out: dict, obj: dict, values: dict, root: str) -> None:
         from quenching.specs.backends.git import branch_config   # deferred: git imports parse
         out["backend"] = "git"
         branch_values = branch_config(root)
-        for key in BRANCH_CONFIG_KEYS:
+        if not branch_values:           # empty, or unreadable: only the second stops a write
+            from quenching.specs.backends.git import held_config
+            branch_values, unread = held_config(root)
+            if unread:
+                out["configUnread"] = unread
+        for key in BRANCH_CONFIG_KEYS + REMOVED_KEYS:
             if key in branch_values:
                 values[key] = branch_values[key]
         value = values.get("artifactLanguage")
@@ -210,6 +215,9 @@ def _read_scalars(out: dict, values: dict) -> None:
     val = values.get("worktreeSetup")
     if isinstance(val, str) and val.strip():
         out["worktreeSetup"] = val.strip()
+    paths = values.get("sharedPaths")
+    if isinstance(paths, list):
+        out["sharedPaths"] = [v.strip() for v in paths if isinstance(v, str) and v.strip()]
 
 
 def _read_azure_states(out: dict, values: dict) -> None:
@@ -307,6 +315,9 @@ def _read_subjects(out: dict, values: dict) -> None:
             tags = val.get("tags")
             if isinstance(tags, list):
                 entry["tags"] = [t.strip() for t in tags if isinstance(t, str) and t.strip()]
+            team = val.get("team")
+            if isinstance(team, str) and team.strip():
+                entry["team"] = team.strip()   # inherited by `new` (spec 752)
             subjects[key.strip()] = entry
         out["subjects"] = subjects
 
@@ -322,12 +333,20 @@ def _read_tag_catalog(out: dict, values: dict) -> None:
                              and isinstance(desc, str) and desc.strip()}
 
 
+#: Keys a catalogue may still declare, so a spec that holds one reads and projects, but that no
+#: new write takes: `epic` is a level derived from the document (`parse/epics.py`), not a type.
+RESERVED_TYPES = ("epic",)
+
+
 def _read_work_item_types(out: dict, values: dict) -> None:
     # The abstract key a spec's `workItemType:` and `--type` carry — `{description, azure,
     # github, default}`. `description` is prompt material exactly like a `tagCatalog` value,
     # so an entry without one cannot be proposed and is dropped at the read, same as there.
     # `azure`/`github` are each independently optional: an entry may name only one backend
-    # without breaking the other. `default` marks the repo's fallback entry.
+    # without breaking the other. `default` marks the repo's fallback entry. `name` is the label
+    # shown, `classOfService` the class a spec of this type reads when it declares none; no type
+    # name is treated specially by the code.
+    from quenching.specs.service import CLASSES   # deferred: `service` imports `iterations`
     types_raw = values.get("workItemTypes")
     if isinstance(types_raw, dict):
         types: dict[str, dict] = {}
@@ -338,12 +357,20 @@ def _read_work_item_types(out: dict, values: dict) -> None:
             if not (isinstance(description, str) and description.strip()):
                 continue
             entry = {"description": description.strip()}
-            for backend_key in ("azure", "github"):
+            for backend_key in ("azure", "github", "name"):
                 name = val.get(backend_key)
                 if isinstance(name, str) and name.strip():
                     entry[backend_key] = name.strip()
             if val.get("default") is True:
                 entry["default"] = True
+            declared = val.get("classOfService")
+            if declared in CLASSES:
+                entry["classOfService"] = declared
+            elif declared is not None:
+                out.setdefault("typeIssues", []).append({
+                    "code": "sp-type-class-unknown", "key": "workItemTypes", "type": key.strip(),
+                    "message": f"`workItemTypes.{key.strip()}.classOfService` is no class of "
+                               f"service ({', '.join(CLASSES)}); the type gives no default class"})
             types[key.strip()] = entry
         out["workItemTypes"] = types
 
@@ -379,7 +406,7 @@ def load_config(root: str, *, detect_provider_info: bool = True) -> dict:
         values.update(namespace(envelope, name))
     provider = envelope["provider"]
     provider_host = envelope["providerHost"]
-    out = {"path": path, "present": envelope["present"], "unparseable": None,
+    out = {"path": posix_path(path), "present": envelope["present"], "unparseable": None,
            "configSource": envelope["source"], "configProviderRefusal": envelope["providerRefusal"],
            "unknownKeys": envelope["unknownKeys"],
            "unknownNamespaces": envelope["unknownNamespaces"],
@@ -387,10 +414,17 @@ def load_config(root: str, *, detect_provider_info: bool = True) -> dict:
            "backend": provider, "provider": provider, "backendDeclared": False,
            "unknownProvider": provider_host if provider is None else None,
            "unknownBackend": None,
-           "worktreeSetup": None,
+           "worktreeSetup": None, "sharedPaths": [],
            "azureStates": None, "hooks": {}, "profiles": None,
            "azurePlacement": {}, "azureColumns": {}, "subjects": {}, "tagCatalog": {},
-           "workItemTypes": {},
+           "workItemTypes": {}, "people": [], "teams": [], "directoryIssues": [],
+           "areas": [], "areaIssues": [],
+           "iterationsDeclared": False, "milestones": [], "fileDeclared": {},
+           "planIssues": [],
+           "okrs": [], "projects": [],
+           "classesOfService": read_policy({})[0], "serviceIssues": [],
+           "flow": read_flow({})[0], "flowIssues": [],
+           "rolePolicy": read_role_policy({})[0], "roleIssues": [],
            "legacyPath": envelope["legacyPath"]}
     if envelope["unparseable"]:
         out["unparseable"] = envelope["unparseable"]
@@ -404,7 +438,16 @@ def load_config(root: str, *, detect_provider_info: bool = True) -> dict:
     if refusal:
         out["storeRefusal"] = refusal
     obj = raw
+    # What the repository file declares, before the store branch is laid over it: the only list a
+    # write may fall back on, since a list read from the branch may be stale by then.
+    out["fileDeclared"] = {key: values.get(key) for key in ("milestones", "okrs", "projects")}
     _read_backend(out, obj, values, root)
+    if out["unknownProvider"] and out["backend"] == "git":
+        # The git store names no code host; a GitHub card is an issue of `origin`'s repository.
+        card = (out.get("card") or {}).get("provider")
+        out["provider"] = declared_provider(origin_remote(root), card if card == "github" else None)
+        if out["provider"]:
+            out["unknownProvider"] = None
     _read_scalars(out, values)
     _read_azure_states(out, values)
     _read_hooks(out, values)
@@ -413,6 +456,31 @@ def load_config(root: str, *, detect_provider_info: bool = True) -> dict:
     _read_subjects(out, values)
     _read_tag_catalog(out, values)
     _read_work_item_types(out, values)
+    out["people"], out["teams"], out["directoryIssues"] = read_directory(values)
+    out["areas"], out["areaIssues"] = read_areas(values, out["teams"])
+    # Iterations left with spec 2613: a leftover list is read for nothing but `doctor`'s
+    # `sp-iterations-removed`, and every other command ignores it.
+    out["iterationsDeclared"] = iterations_leftover(values)
+    held, unreadable = [], []
+    if out["backend"] == "git":
+        from quenching.specs.backends.git import branch_elements   # deferred, like branch_config
+        held, unreadable = branch_elements(root, "milestone")
+    united, element_issues = with_elements(values, held, unreadable)
+    out["milestones"], out["planIssues"] = read_milestones(united, out["teams"])
+    out["planIssues"] += element_issues
+    # What `specs.okrs` declares, as is: the elements are read by the verbs that need them.
+    out["okrs"] = values["okrs"] if values.get("okrs") is not None else []
+    out["projects"] = values["projects"] if values.get("projects") is not None else []
+    if out["backend"] == "git":
+        from quenching.specs.backends.git import refused_read
+        refused = refused_read(root)
+        if refused:
+            out["planIssues"].append({
+                "remedy": "restore access to the store's remote and run the command again",
+                **refused, "key": "milestones"})
+    out["classesOfService"], out["serviceIssues"] = read_policy(values)
+    out["flow"], out["flowIssues"] = read_flow(values)
+    out["rolePolicy"], out["roleIssues"] = read_role_policy(values)
     return out
 
 
@@ -430,6 +498,7 @@ def resolve_subject(cfg: dict, key: str | None) -> tuple[dict | None, dict]:
     subjects at all is what makes an unresolved one — explicit or defaulted — a refusal
     instead: a spec born with no resolved subject fails the team's own checklist (no Parent),
     and `## Open Decisions` calls refusing the only honest end."""
+    name = config_name(cfg.get("path"))
     subjects = cfg.get("subjects") or {}
     if key is None and not subjects:
         return None, {}
@@ -437,14 +506,14 @@ def resolve_subject(cfg: dict, key: str | None) -> tuple[dict | None, dict]:
     if not resolved_key:
         return None, {
             "code": "sp-no-subject", "exit": 2,
-            "message": f"subjects are declared in {CONFIG_FILE} but none resolved — pass "
+            "message": f"subjects are declared in {name} but none resolved — pass "
                        f"`--subject <key>`, or declare `azurePlacement.defaultSubject`; "
                        f"declared: {', '.join(sorted(subjects))}",
         }
     if resolved_key not in subjects:
         return None, {
             "code": "sp-subject-unknown", "exit": 2, "subject": resolved_key,
-            "message": f"subject '{resolved_key}' is not declared in {CONFIG_FILE}'s "
+            "message": f"subject '{resolved_key}' is not declared in {name}'s "
                        f"`subjects` — declared: {', '.join(sorted(subjects))}",
         }
     return subjects[resolved_key], {}
@@ -476,17 +545,31 @@ def resolve_type_key(cfg: dict, key: str | None) -> tuple[str | None, dict]:
     have, declared or not. Omitted is never a refusal — a spec born with no `workItemType:`
     still resolves one at build time, through `resolve_work_item_type`'s own default/floor
     chain, so there is no `defaultSubject`-shaped fallback to ask for here."""
+    name = config_name(cfg.get("path"))
     types = cfg.get("workItemTypes") or {}
     if key is None:
         return None, {}
+    if key in RESERVED_TYPES:
+        return None, {
+            "code": "sp-type-reserved", "exit": 2, "type": key,
+            "message": f"`{key}` is a level, derived from the specs a document lists "
+                       f"(`level: {key}`), not a type — a new write does not take it"}
     if key not in types:
         return None, {
             "code": "sp-type-unknown", "exit": 2, "type": key,
-            "message": f"type '{key}' is not declared in {CONFIG_FILE}'s `workItemTypes`" + (
+            "message": f"type '{key}' is not declared in {name}'s `workItemTypes`" + (
                 f" — declared: {', '.join(sorted(types))}" if types
                 else " — nothing is declared there"),
         }
     return key, {}
+
+
+def default_type_key(cfg: dict) -> str | None:
+    """The catalogue's `default` entry a new spec is born with when none is named, else None."""
+    for key, entry in (cfg.get("workItemTypes") or {}).items():
+        if entry.get("default") and key not in RESERVED_TYPES:
+            return key
+    return None
 
 
 def azure_workitemtype_retirement(cfg: dict, frontmatter_type: str | None) -> dict | None:
@@ -499,6 +582,7 @@ def azure_workitemtype_retirement(cfg: dict, frontmatter_type: str | None) -> di
     the old key changes nothing a create would write. Declared as the only entry that WOULD
     have answered, ignoring it changes the item a create writes, so this refuses instead of
     silently substituting `AZ_SPEC_TYPE` for what a human actually declared."""
+    name = config_name(cfg.get("path"))
     from quenching.specs.backends.azure import AZ_SPEC_TYPE   # deferred: see the module docstring
     old = (cfg.get("azurePlacement") or {}).get("workItemType")
     if not old:
@@ -511,13 +595,13 @@ def azure_workitemtype_retirement(cfg: dict, frontmatter_type: str | None) -> di
     if answered_by_catalog:
         return {
             "code": "sp-az-workitemtype-retired-unused", "severity": "warn", "exit": 0,
-            "message": f"{CONFIG_FILE}'s `azurePlacement.workItemType` ('{old}') is retired "
+            "message": f"{name}'s `azurePlacement.workItemType` ('{old}') is retired "
                        f"and unread — `workItemTypes` already resolves '{resolved}' for this "
                        f"create; dead configuration, changing nothing",
         }
     return {
         "code": "sp-az-workitemtype-only-answer", "severity": "error", "exit": 2,
-        "message": f"{CONFIG_FILE}'s `azurePlacement.workItemType` ('{old}') is retired and "
+        "message": f"{name}'s `azurePlacement.workItemType` ('{old}') is retired and "
                    f"was the only declared answer for this create's type — migrate it into "
                    f"a `workItemTypes` entry (`default: true`, or matching `--type`); "
                    f"writing '{AZ_SPEC_TYPE}' in its place would not be what was declared",
