@@ -15,7 +15,7 @@ backfill instead of one term, see `/quenching-knowledge glossary-backfill`.
 ### 1. Locate the glossary
 Find `/docs/glossary.md` — the bundle root is the fixed `/docs/` convention. If the
 `concepts/` home or the glossary seed is **missing**, stop and offer
-`/quenching-knowledge align` to install the skeleton, then stop; do not resume in the same run. Read the
+`/quenching-align knowledge` to install the skeleton, then stop; do not resume in the same run. Read the
 current list so you can place the entry and detect an existing one. **Done when:** the glossary path
 and baseline are resolved, or the missing-bundle handoff is reported.
 
@@ -45,11 +45,9 @@ Verify every file you touched against
 plus this skill's own gate: the list is still sorted and its links resolve. **Done when:** the
 entry is written or the run stopped with its reason.
 
-## Invariants to never violate
+## Invariants
 
-- Never fold a full explanation into a glossary entry — one sentence + a link; depth goes to
-  a `concepts/` concept doc.
-- Never invent a link target; link only a doc that exists, else leave the entry unlinked.
-- Never clobber a filled definition or link on merge; never leave the list unsorted.
-- Never create a per-term file or add a term outside `glossary.md`; never give the
-  glossary frontmatter beyond its shipped stamp, and never add frontmatter to `concepts/index.md`.
+- A glossary entry is one sentence + a link; depth goes to a `concepts/` concept doc.
+- A link targets a doc that exists, else the entry stays unlinked.
+- A merge keeps every filled definition or link, and the list stays sorted.
+- Terms live in `glossary.md` alone, whose frontmatter is its shipped stamp; `concepts/index.md` carries none.

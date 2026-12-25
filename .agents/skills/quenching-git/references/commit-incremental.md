@@ -19,8 +19,11 @@ language, while commit subjects and messages remain canonical English artifacts.
 
 Read the target's git conventions, then collect one initial snapshot:
 
+```text
+git_read(verb="conventions")
+```
+
 ```bash
-.agents/quenching/bin/cq git conventions --json
 git status --short
 git diff --name-status
 git diff --cached --name-status
@@ -63,6 +66,23 @@ applies. The subject describes the group's concern, not its file list.
 **Done when:** every group has a disjoint explicit path list and one resolved English subject.
 
 ### 4. Confirm, then stage and commit each group
+
+`git commit` records the whole index, so read it before the decision sheet, and again after the
+answer, before the first `git add`:
+
+```bash
+git status --long
+git diff --cached --name-status --no-renames
+```
+
+Stop here, leaving the index as it is, when either holds:
+
+- The first command reports a merge, rebase or cherry-pick in progress. Report it with the paths the
+  second lists; the human ends that operation, then runs this flow again.
+- The second lists a path outside the first group; the old path of a `git mv` belongs to the group of
+  its new one. Report each such path and the two ways on: commit everything staged as one commit with
+  `/quenching-git commit "<subject>"`, or take those paths out of the index by hand, which loses a
+  staged untrack, mode bit or version that the file on disk does not have. Then run this flow again.
 
 Before the first `git add`, show the full group table, paths, diffs, subjects and the two byte/secret
 guards' clean result. Put one decision sheet ([specs-develop/questions.md](.agents/quenching/references/specs-develop/questions.md) §1; A carry out, B decline) on whether to carry out the listed commits, and end the turn;

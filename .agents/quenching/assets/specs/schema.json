@@ -11,11 +11,17 @@
 
   "frontmatter": {
     "required": ["title", "date"],
-    "optional": ["verification", "priority", "refined", "approved", "branch", "pr", "reviewed", "merge", "buildCost", "run", "outcome", "workItemType", "epic", "dependsOn", "tags", "assignee", "start", "target"],
+    "optional": ["verification", "card", "priority", "refined", "approved", "branch", "pr", "reviewed", "merge", "buildCost", "run", "swept", "released", "testCost", "integrationDecision", "okr", "outcome", "workItemType", "level", "epic", "dependsOn", "tags", "assignee", "start", "target", "end", "subject", "team", "area", "owner", "assignees", "iteration", "milestone", "milestones", "classOfService", "due", "costOfDelay", "agentTime", "agentEffort", "humanEffort"],
     "verification": ["per-task", "per-section", "end-of-plan"],
     "outcome": ["done", "abandoned"],
 
     "records": {
+      "card": {
+        "fields": ["number", "provider"],
+        "writtenBy": "create",
+        "writeOnce": true,
+        "why": "the tracker card a git-store spec projects onto, when its number is not the spec id: the card is created first and its number is the id, but a number the store already holds (a legacy archived spec) cannot be the id, so the spec takes the counter's next free id and the card number is kept here. Since the capture stamps it for every spec that creates a card, it also carries the `provider` that created the item: it is the proof `specs status` reads as `item` for `Closes #<n>` / `work_item`. Absent (a spec captured before this, or with the card off), the card number is the spec id and no item is claimed. No derivation recovers it: the tracker never wrote the spec id anywhere the store reads."
+      },
       "priority": {
         "fields": ["level", "criticality", "complexity", "date"],
         "writtenBy": "triage",
@@ -37,17 +43,17 @@
       },
       "approved": {
         "fields": ["date", "by"],
-        "by": { "levels": ["human", "session", "low-gear", "orchestrator-forced"] },
+        "by": { "levels": ["human", "human-in-context", "session", "low-gear", "orchestrator-forced"] },
         "writtenBy": "develop, or execute inline",
         "writeOnce": true,
         "label": "spec:approved",
-        "why": "that this spec may be built, and on whose authority. `by: human` is the fact no derivation reproduces \u2014 a person read what the spec commits to and said go; it is what the retired backlog/ -> ready/ git mv carried, and an agent can satisfy every section itself, so section completeness can never stand in for it. `by: low-gear` is a DIFFERENT fact, and the field exists to keep the two apart: under the `low` level of the scale the human authorised the MODE rather than this spec, and the pass stamps on that authority with the review relocated to the spec\u0027s own URL in the backend rather than removed. `by: session` is the simple path: the session itself stamps once the trust criterion closes from evidence alone, and `low-gear` stays valid as the historical value of the retired gear. `by: orchestrator-forced` is a THIRD fact: the human invoked an autonomous orchestration (`--autonomous`) and the conductor forced the `low` gear on a spec that was never read by a person; `develop` is the only command that stamps it, at the point it stamps `low-gear`, so the orchestrator itself still writes nothing. An absent `by:` reads as `human` \u2014 nothing else could write this record before the field existed, so no spec needs backfilling. Neither value is ever inferred from the sections, which is why the record outlived the folder it replaced. The `spec:approved` label is projected from the record\u0027s PRESENCE and does not branch on `by:`: the label says the spec carries the record, the field says whose word it is."
+        "why": "that this spec may be built, and on whose authority. `by: human` is the fact no derivation reproduces \u2014 a person read what the spec commits to and said go; it is what the retired backlog/ -> ready/ git mv carried, and an agent can satisfy every section itself, so section completeness can never stand in for it. `by: low-gear` is a DIFFERENT fact, and the field exists to keep the two apart: under the `low` level of the scale the human authorised the MODE rather than this spec, and the pass stamps on that authority with the review relocated to the spec\u0027s own URL in the backend rather than removed. `by: session` is the simple path: the session itself stamps once the trust criterion closes from evidence alone, and `low-gear` stays valid as the historical value of the retired gear. `by: orchestrator-forced` is a THIRD fact: the human invoked an autonomous orchestration (`--autonomous`) and the conductor forced the `low` gear on a spec that was never read by a person; `develop` is the only command that stamps it, at the point it stamps `low-gear`, so the orchestrator itself still writes nothing. `by: human-in-context` is a person\u0027s go the session read in the conversation (the go on develop\u0027s closing sheet, the yes of execute\u0027s inline question) and stamped without the client\u0027s confirmation: it is a human\u0027s word like `human`, and the value says it was read, never confirmed, so a reader who needs the confirmed fact filters on `human` alone. An absent `by:` reads as `human` \u2014 nothing else could write this record before the field existed, so no spec needs backfilling. Neither value is ever inferred from the sections, which is why the record outlived the folder it replaced. The `spec:approved` label is projected from the record\u0027s PRESENCE and does not branch on `by:`: the label says the spec carries the record, the field says whose word it is."
       },
       "branch": {
-        "fields": ["base", "work"],
+        "fields": ["base", "work", "supersedes", "reason"],
         "writtenBy": "execute, or git:branch",
         "writeOnce": true,
-        "why": "after a merge, git cannot say what the base was"
+        "why": "after a merge, git cannot say what the base was. `supersedes` and `reason` are written only by `record branch --supersede <reason>`, the one audited route for a rebuilt branch: it moves `work` and keeps the previous head and the why beside it"
       },
       "pr": {
         "fields": ["number", "url", "date"],
@@ -70,7 +76,7 @@
         "writtenBy": "git:merge",
         "writeOnce": true,
         "label": "spec:merged",
-        "why": "the strategy was a choice and the subject names the merge it produced. The subject is known BEFORE the merge, so the record is stamped on the work branch and the merge is the last action of `git:merge`'s own run — nothing is written to the base after it. Under `rebase` and `fast-forward` no merge commit exists, so the subject is an explicit none. A spec archived before this change carries `{strategy, commit}` and is read as-is, never backfilled: a recorded sha describes a commit that exists. `pr:` is optional and absent on every local merge; `gh pr merge --merge|--squash|--rebase` maps onto three of the four strategies, so `pr:` under `fast-forward` — which has no `gh` equivalent — is refused. `specs:conclude` never stamps this record; it stops before the merge and names `git:merge` in its own handoff."
+        "why": "the strategy was a choice and the subject names the merge it produced. It is stamped AFTER the merge is confirmed, in the spec store and never on the base: stamped earlier, a run that stops in between records a merge that never happened. `promote` and `reconcile` check it against the git and refuse one the git contradicts (`sp-not-merged`). Under `rebase` and `fast-forward` no merge commit exists, so the subject is an explicit none. A spec archived before this change carries `{strategy, commit}` and is read as-is, never backfilled: a recorded sha describes a commit that exists. `pr:` is optional and absent on every local merge; `gh pr merge --merge|--squash|--rebase` maps onto three of the four strategies, so `pr:` under `fast-forward` — which has no `gh` equivalent — is refused. `specs:conclude` never stamps this record; it stops before the merge and names `git:merge` in its own handoff."
       },
       "buildCost": {
         "fields": ["status", "date", "source", "measurements", "reason"],
@@ -79,14 +85,75 @@
         "writeOnce": false,
         "why": "observed build usage cannot be reconstructed from task files or git after its explicitly scoped transcript is lost. source carries runtime, transcript/agent scope and measurement coverage; measurements is a compact JSON scalar of per-model observed request counts and input/cache/output totals, plus maxRequestExposureTokens (reported request exposure, never silently relabelled a context peak). Unknown or unavailable telemetry has status unavailable, an empty measurements scalar and a reason, never fabricated zeros or estimates. The declared-reading heuristic is derived output and never belongs in this record. Conclude may replace unavailable with new evidence, writing every field so stale reasons or measurements cannot survive a re-stamp."
       },
+      "agentTime": {
+        "fields": ["total", "elapsed", "sessions", "runtime", "scope", "date", "permissionWait", "bySession"],
+        "permissionWait": {"levels": ["none", "not-discounted"]},
+        "scope": {"levels": ["build"]},
+        "writtenBy": "conclude",
+        "writeOnce": false,
+        "why": "how long the agent actually worked building a spec, read from the sessions of the machine that ran them: `total` is the sum of the sessions' active minutes, `elapsed` the minutes of the clock they cover, so parallel agents make `total` the larger. Waiting for a person and waiting for a subagent are not active time. It is a record of its own because `buildCost` holds tokens and has another owner. `cq specs agent-time` writes it; a spec with no readable session has no record, never a zero."
+      },
+      "agentEffort": {"fields": ["minutes", "via", "by", "why", "date", "basis"], "basis": {"levels": ["none"]}, "via": {"levels": ["human", "agent"]}, "writtenBy": "effort", "writeOnce": false, "verb": "effort", "why": "the agent's time the spec asks for, fixed with a reason; `via: human` is not replaced by an agent run. `basis: none` marks an agent value fixed where the history had no base. Written only by `cq specs effort`, never summed with `humanEffort`."},
+      "humanEffort": {"fields": ["decide", "review", "act", "via", "by", "why", "date"], "decide": {"levels": ["0", "5", "15", "30", "60", "120"]}, "review": {"levels": ["0", "5", "15", "30", "60", "120"]}, "act": {"levels": ["0", "5", "15", "30", "60", "120"]}, "via": {"levels": ["human", "agent"]}, "writtenBy": "effort", "writeOnce": false, "verb": "effort", "why": "the human attention the spec asks for, declared and never measured: minutes to decide, to review and to act outside the system, each the ceiling of a closed band. Written only by `cq specs effort`."},
       "run": {
         "fields": ["state", "verifier", "by", "date"],
-        "state": {"levels": ["done", "continue", "blocked", "failed"]},
+        "state": {"levels": ["done", "continue", "blocked", "failed", "interrupted"]},
         "verifier": {"levels": ["pass", "fail", "not-run"]},
         "by": {"levels": ["verifier"]},
         "writtenBy": "spec-runner",
         "writeOnce": false,
         "why": "the board shows how the last orchestrated step of a spec ended without the orchestrator holding a write grant (spec 1774, decision A): the spec-runner stamps this one short record at the end of its step. NOTE and TOKENS of the return format stay out of the store. Each step rewrites every field, so the record always describes the latest step. `verifier=pass|fail` is refused unless the same call carries `by=verifier` (`sp-run-verdict-unattested`): the verdict is the `verifier` agent's, never the runner's own."
+      },
+      "swept": {
+        "fields": ["captured", "declined", "date"],
+        "writtenBy": "conclude",
+        "writeOnce": false,
+        "why": "the proof that conclude's step 6 sweep ran (spec 663): an autonomous conclude once left three automation defects as loose Discoveries and archived the spec, and nothing could see it. captured is the comma-separated ids of the specs the sweep created, or none; declined is how many candidates it turned down, each with its reason on a `declined:` line of ## Discoveries. `promote --to archive --outcome done` refuses `sp-unswept` (not waived by --force) a spec approved by orchestrator-forced on or after 2026-11-30 that carries no swept; an empty sweep is `captured=none`, `declined=0`."
+      },
+      "released": {
+        "fields": ["date", "version"],
+        "writtenBy": "git:promote",
+        "writeOnce": false,
+        "why": "the day the spec reached production, which is the release branch (spec 2594): `/quenching-git promote` stamps it on every spec the promote PR carried, once the PR merged. `cq specs flow` reads it for the lead time from capture to production and for the specs done in the integration branch and still awaiting the promote; nothing derived from it is stored. `version` is the release that carried it (spec 2613): `cq specs release <X.Y.Z>`, after the tag, writes it into every `released` that names none, idempotently and never over a version already written; the portal's delivery badge reads it. A target without `/release` keeps `released` without `version`."
+      },
+      "testCost": {
+        "fields": ["currency", "threshold", "estimated", "actual", "cuts", "verdict", "by", "date"],
+        "verdict": {"levels": ["pass", "stop", "unknown"]},
+        "by": {"levels": ["human", "human-in-context", "session"]},
+        "writtenBy": "git:release",
+        "writeOnce": false,
+        "why": "the summary of the test-cost gate on the spec that conducts a release (spec 2697): currency and threshold as declared in `specs.release.testCost`, the estimated total of the list the human approved, the actual total once known, how many tests were cut, the gate's verdict (`unknown` never passes) and who decided. It is rewritten because the actual cost arrives after the estimate. The per-test table (estimated, actual, cut, covers) is the `test-cost.json` artifact beside the spec, never a JSON string here. `cq specs test-cost` writes neither: `/quenching-git release` stamps both after the human's answer."
+      },
+      "integrationDecision": {
+        "fields": ["decision", "until", "by", "date"],
+        "decision": {"levels": ["include", "revert", "defer"]},
+        "by": {"levels": ["human", "human-in-context", "session"]},
+        "writtenBy": "po, or git:revert",
+        "writeOnce": false,
+        "why": "what a human decided about a spec that stayed on the integration branch past `specs.release.maxAgeDays` (spec 2700): `include` puts it in the next release and keeps it in the alert until `released`; `revert` takes it out of the alert, the revert itself being `/quenching-git revert spec:<id>`'s; `defer` silences the alert through `until`, after which it comes back. It is rewritten because a deferral expires and a decision changes; each write stays in the activity feed."
+      },
+      "costOfDelay": {
+        "fields": ["business", "time", "risk", "size", "date"],
+        "writtenBy": "triage",
+        "writeOnce": false,
+        "business": { "levels": ["1", "2", "3", "5", "8", "13", "20"] },
+        "time": { "levels": ["1", "2", "3", "5", "8", "13", "20"] },
+        "risk": { "levels": ["1", "2", "3", "5", "8", "13", "20"] },
+        "size": { "levels": ["xs", "s", "m", "l", "xl"] },
+        "why": "the relative cost of delay a human judged (spec 758): business value, time criticality and risk reduction or opportunity enablement on a modified Fibonacci scale, and an optional relative t-shirt size — never hours. `cq specs rank` derives the WSJF from it at read time; nothing derived is stored."
+      },
+      "okr": {
+        "fields": [
+          "linked",
+          "measured",
+          "estimated",
+          "pending",
+          "date"
+        ],
+        "writtenBy": "okr-link",
+        "writeOnce": false,
+        "verb": "okr-link",
+        "why": "what the spec gave the store's key results, by count (spec 2797): contributions, those with a measured value, with an estimated one, and those still to measure or only planned. The contributions themselves are the `okr.json` artifact beside the spec; `cq specs okr-link` writes both in one commit."
       },
       "outcome": {
         "valuesFrom": "frontmatter.outcome",

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 COMPLEXITY = ("none", "low", "medium", "high", "xhigh")
 MERGE = ("policy", "never", "dependencies", "all")
+EXECUTE_VIA = ("session", "runner")
 MAX_WORKERS = 8
 
 DEFAULTS = {
@@ -15,6 +16,8 @@ DEFAULTS = {
     "maxWorkers": 3,
     "maxLaunches": 40,
     "livenessMinutes": 20,
+    "claimMinutes": 45,
+    "executeVia": "runner",
 }
 
 
@@ -31,7 +34,7 @@ def coerce(block) -> tuple[dict, list[str]]:
     if not isinstance(block, dict):
         return settings, ["shared.autonomy is not an object; defaults apply"]
     warnings: list[str] = []
-    for key, allowed in (("runAloneUpTo", COMPLEXITY), ("merge", MERGE)):
+    for key, allowed in (("runAloneUpTo", COMPLEXITY), ("merge", MERGE), ("executeVia", EXECUTE_VIA)):
         if key in block:
             if block[key] in allowed:
                 settings[key] = block[key]
@@ -39,7 +42,7 @@ def coerce(block) -> tuple[dict, list[str]]:
                 warnings.append(f"shared.autonomy.{key} must be one of {', '.join(allowed)}; "
                                 f"{DEFAULTS[key]} applies")
     for key, low, high in (("maxWorkers", 1, MAX_WORKERS), ("maxLaunches", 1, None),
-                           ("livenessMinutes", 1, None)):
+                           ("livenessMinutes", 1, None), ("claimMinutes", 1, None)):
         if key in block:
             if _integer(block[key], low, high):
                 settings[key] = block[key]

@@ -13,6 +13,7 @@ the one the hooks `cq deploy` ships call, because the `git` package is in every 
 """
 from __future__ import annotations
 
+import os
 import subprocess
 from fnmatch import fnmatchcase
 
@@ -24,6 +25,10 @@ LABEL = "email-not-allowed"
 STAGED_REMEDY = "set an allowed identity: git config user.email <an allowed address>"
 PUSH_REMEDY = ("re-sign the commit: git commit --amend --reset-author (or rebase the older "
                "commits) with an allowed user.email")
+# A spec's build lease (`specs/claims.py`) is a parentless commit signed with this synthetic
+# identity, never the owner's; it is exempt only on its way to the claims namespace.
+CLAIM_REFS = "refs/quenching/claims/"
+LEASE_EMAIL = "quenching@localhost"
 
 
 class AllowlistInvalid(Exception):
@@ -69,7 +74,7 @@ def staged_findings(root: str, patterns: list[str]) -> list[Finding]:
     """The author and committer the next commit will carry, as git reports them to the hook."""
     findings: list[Finding] = []
     for var in ("GIT_AUTHOR_IDENT", "GIT_COMMITTER_IDENT"):
-        done = subprocess.run(["git", "var", var], cwd=root, capture_output=True, text=True)
+        done = subprocess.run(["git", "var", var], cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace")
         email = ident_email(done.stdout) if done.returncode == 0 else ""
         if email and not allowed(email, patterns):
             findings.append(_finding(f"git var {var}", email))
@@ -78,19 +83,23 @@ def staged_findings(root: str, patterns: list[str]) -> list[Finding]:
 
 def push_findings(root: str, hook_input: str, patterns: list[str],
                   remote: str | None = None) -> list[Finding]:
-    """The author and committer of every commit the `pre-push` stdin lines publish."""
+    """The author and committer of every commit the `pre-push` stdin lines publish; the lease
+    identity is exempt only on a line whose remote ref is in the claims namespace."""
     findings: list[Finding] = []
-    seen: set[str] = set()
+    seen: set[tuple[str, bool]] = set()
     for line in hook_input.splitlines():
         fields = line.split()
         if len(fields) != 4:
             continue
+        lease = fields[2].startswith(CLAIM_REFS)
         for sha in _commits_to_push(root, fields[1], fields[3], remote):
-            if sha in seen:
+            if (sha, lease) in seen:
                 continue
-            seen.add(sha)
+            seen.add((sha, lease))
             author, committer = _git(root, "show", "-s", "--format=%ae%n%ce", sha).splitlines()[:2]
             for role, email in (("author", author), ("committer", committer)):
+                if lease and email.strip().lower() == LEASE_EMAIL:
+                    continue
                 if not allowed(email, patterns):
                     findings.append(_finding(f"commit {sha[:12]} ({role})", email))
     return findings
@@ -122,3 +131,21 @@ def render(gate: str, mode: str, found: list[Finding]) -> str:
         lines.append(STAGED_REMEDY if mode == "staged" else PUSH_REMEDY)
     lines.append(f"{gate} ({mode}): {len(found)} finding(s)" if found else f"{gate} ({mode}): clean")
     return "\n".join(lines)
+
+
+# The session a slot lock or a build reservation names: an explicit id, else the first set of these.
+# OpenCode exports the first, Claude Code the second; the third is kept for compatibility.
+SESSION_ENVS = ("OPENCODE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID")
+NONE = "-"
+
+
+def current_session(explicit: str | None = None) -> str | None:
+    """`explicit`, else the first non-empty of `SESSION_ENVS`, else `None` (the caller writes `-`
+    and says the protection that needs the id is inert)."""
+    if explicit:
+        return explicit
+    for name in SESSION_ENVS:
+        value = os.environ.get(name)
+        if value:
+            return value
+    return None

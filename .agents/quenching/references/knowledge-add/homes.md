@@ -7,7 +7,7 @@ The full home boundaries and tree live in
 
 ## Contents
 
-`.agents/quenching/bin/cq components read .agents/quenching/references/knowledge-add/homes.md` returns the heading
+`components_read(verb="read", path=".agents/quenching/references/knowledge-add/homes.md")` returns the heading
 index; `--sections <name>` addresses one.
 
 ## Classification — one question decides the home
@@ -56,7 +56,7 @@ Ask **"what IS this, relative to us?"**:
 - **spec vs vision:** a **parked unit of work** is a **spec** and does **not** belong in this
   bundle at all — it lives at `specs/plans/`, outside it, so route the capture to
   `/quenching-specs create`. A **settled direction** with no deadline is a `vision` and stays here. The
-  full `specs/` ↔ `knowledge/` boundary is owned once by
+  full `specs/` ↔ `/docs/` boundary is owned once by
   [`specs-develop/spec-driven.md`](.agents/quenching/references/specs-develop/spec-driven.md)
   §Boundary.
 - **standards vs catalog:** the *rule* for modeling data (grain/keys) is a `standard`
@@ -104,13 +104,12 @@ contract is [sources.md](.agents/quenching/references/knowledge-import/sources.m
 - If the doc **creates a new folder**, create that folder's `index.md` too (a frontmatter-free
   listing) and link it from the parent — a folder of concepts without one is a `dir-no-index`
   gap, and an unlisted doc is an `index-orphan`.
-- **Never** add frontmatter to an `index.md` (the root's `okf_version` is the only exception,
-  and `/quenching-knowledge align` owns it).
+- An `index.md` carries no frontmatter (the root's `okf_version` is the only exception,
+  and `/quenching-align knowledge` owns it).
 - **`standards/index.md`** has a DERIVED zone: rebuild only what is between
   `<!-- BEGIN GENERATED -->` / `<!-- END GENERATED -->` by scanning `standards/**/*.md`
   (`title`/`description`/`generated.at` or legacy `timestamp`/`type`), grouped by subject
-  subfolder. Never hand-edit
-  inside the markers.
+  subfolder.
 
 ## Enriching the glossary (tail step, every capture)
 

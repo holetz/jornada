@@ -7,63 +7,49 @@ from __future__ import annotations
 
 import os
 
-from quenching.session.transcript import encode_cwd
-
-
-def worktree_gitdir(git_file: str) -> str | None:
-    """The real gitdir a linked worktree's `.git` file points at."""
-    try:
-        with open(git_file, encoding="utf-8") as stream:
-            value = next((line[len("gitdir:"):].strip()
-                          for line in stream if line.startswith("gitdir:")), "")
-    except OSError:
-        return None
-    if not value:
-        return None
-    if not os.path.isabs(value):
-        value = os.path.join(os.path.dirname(git_file), value)
-    return os.path.realpath(value)
+from quenching.common.checkouts import _checkout_root, _common_dir, _read_path, worktree_gitdir
+from quenching.common.paths import claude_project_name
+from quenching.common.slot_paths import slot_number
 
 
 def worktree_branch(gitdir: str) -> str | None:
     """The branch a gitdir's HEAD names, or None when HEAD is detached or unreadable."""
-    try:
-        with open(os.path.join(gitdir, "HEAD"), encoding="utf-8") as stream:
-            head = stream.read().strip()
-    except OSError:
-        return None
+    head = (_read_path(os.path.join(gitdir, "HEAD")) or "").strip()
     prefix = "ref: refs/heads/"
     return head[len(prefix):] if head.startswith(prefix) else None
 
 
-def _checkout_root(start: str) -> str | None:
-    """The nearest directory at or above `start` that holds a `.git` entry."""
-    current = os.path.realpath(start)
-    while True:
-        if os.path.lexists(os.path.join(current, ".git")):
-            return current
-        parent = os.path.dirname(current)
-        if parent == current:
-            return None
-        current = parent
+def same_repository(where, cwd) -> bool:
+    """Whether a session that ran in `where` may be picked unasked from `cwd`: the same directory,
+    or one of the same repository. A repository nested under `cwd` is another project."""
+    if os.path.realpath(where) == os.path.realpath(cwd):
+        return True
+    common = _common_dir(os.fspath(cwd))
+    return common is not None and common == _common_dir(os.fspath(where))
 
 
-def _common_dir(root: str) -> str | None:
-    checkout = _checkout_root(root)
-    if checkout is None:
-        return None
-    dot_git = os.path.join(checkout, ".git")
-    if os.path.isdir(dot_git):
-        return os.path.realpath(dot_git)
-    gitdir = worktree_gitdir(dot_git)
-    if not gitdir:
-        return None
-    try:
-        with open(os.path.join(gitdir, "commondir"), encoding="utf-8") as stream:
-            value = stream.read().strip()
-    except OSError:
-        return gitdir
-    return os.path.realpath(value if os.path.isabs(value) else os.path.join(gitdir, value))
+def removed_slot(where, cwd) -> bool:
+    """Whether `where` is, or sits in, a `<main>-slot-N` of `cwd`'s repository that is gone from
+    disk: the name is all that still ties it to the repository once git has forgotten it."""
+    checkout = _common_dir(os.fspath(cwd))
+    main = checkout and _main_path(checkout, os.fspath(cwd))
+    if not main:
+        return False
+    main = os.path.realpath(main)
+    path = os.path.realpath(where)
+    while path != os.path.dirname(path):
+        if slot_number(main, path) is not None:
+            return not os.path.exists(path)
+        path = os.path.dirname(path)
+    return False
+
+
+def foreign_to(asked):
+    """`foreign(where)`: whether a session in `where` is outside the repository of `asked`, the one
+    directory the caller named. Outside any repository, `asked` claims all that lies under it."""
+    if _checkout_root(os.fspath(asked)) is None:
+        return lambda where: False
+    return lambda where: not same_repository(where, asked)
 
 
 def _main_path(common: str, root: str) -> str | None:
@@ -71,14 +57,10 @@ def _main_path(common: str, root: str) -> str | None:
     else the checkout discovery started from when it holds the common dir itself."""
     if os.path.basename(common) == ".git":
         return os.path.dirname(common)
-    try:
-        with open(os.path.join(common, "config"), encoding="utf-8") as stream:
-            for line in stream:
-                key, _, value = line.partition("=")
-                if key.strip() == "worktree" and value.strip():
-                    return os.path.realpath(os.path.join(common, value.strip()))
-    except OSError:
-        pass
+    for line in (_read_path(os.path.join(common, "config")) or "").split("\n"):
+        key, _, value = line.partition("=")
+        if key.strip() == "worktree" and value.strip():
+            return os.path.realpath(os.path.join(common, value.strip()))
     checkout = _checkout_root(root)
     if checkout and worktree_gitdir(os.path.join(checkout, ".git")) == common:
         return checkout
@@ -103,11 +85,7 @@ def list_worktrees(root: str) -> list[dict]:
     linked = []
     for name in names:
         entry = os.path.join(base, name)
-        try:
-            with open(os.path.join(entry, "gitdir"), encoding="utf-8") as stream:
-                pointer = stream.read().strip()
-        except OSError:
-            continue
+        pointer = (_read_path(os.path.join(entry, "gitdir")) or "").strip()
         if not pointer:
             continue
         path = os.path.dirname(os.path.normpath(os.path.join(entry, pointer)))
@@ -118,7 +96,7 @@ def list_worktrees(root: str) -> list[dict]:
 
 def session_slug(path) -> str:
     """The `~/.claude/projects/` folder name for a cwd — the direct direction only."""
-    return encode_cwd(path)
+    return claude_project_name(path)
 
 
 def with_slugs(worktrees: list[dict]) -> list[dict]:

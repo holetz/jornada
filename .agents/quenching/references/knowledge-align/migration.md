@@ -1,11 +1,11 @@
 # Migration — variant → canonical, with blast-radius safety
 
-In an existing repo with variant names, `/quenching-knowledge align` **proposes convergence to the canonical
+In an existing repo with variant names, `/quenching-align knowledge` **proposes convergence to the canonical
 name**.
 
 ## Contents
 
-`.agents/quenching/bin/cq components read .agents/quenching/references/knowledge-align/migration.md` returns the heading index;
+`components_read(verb="read", path=".agents/quenching/references/knowledge-align/migration.md")` returns the heading index;
 `--sections` addresses one.
 
 ## 1. Map variant → canonical
@@ -23,7 +23,7 @@ then in place, and what changes is the shape inside it.
 | --- | --- |
 | `docs/arquitetura/`, `docs/architecture-docs/` | `standards/` (or `standards/architecture/` if only that) |
 | `docs/adr/`, `docs/decisions` (ADRs) | `standards/<subject>/` — restamp `type: decision` → `standard` (§1f) |
-| `docs/backlog/`, `BACKLOG.md`, `docs/tarefas/` | `specs/` — **outside** the bundle (§1e) |
+| `docs/backlog/`, `BACKLOG.md`, `docs/tarefas/` | stays put; each task becomes a spec (§1e) |
 | `VISION.md`, `ROADMAP.md`, `docs/direcao/` | `vision/` |
 | `docs/catalogo_dados/`, `docs/dominio/`, `docs/data/` | `catalog/` |
 | `docs/normativos/`, `docs/regulamentos/` | `external/regulations/` (content) |
@@ -44,7 +44,7 @@ is written in is owned by the bundle's `docs/standards/agents/communication.md`.
 ### 1b. File-slug translation + prefix-cluster folding
 
 Convergence reaches the **filename** too — a non-English concept-doc slug and a prefix-cluster
-are both smells `/quenching-knowledge align` resolves as renames (each swept for its blast radius, ⇒ §3–4).
+are both smells `/quenching-align knowledge` resolves as renames (each swept for its blast radius, ⇒ §3–4).
 
 - **Translate non-English slugs** on the technical homes (`standards/`, `vision/`,
   `documentation/`, `external/` non-identifier) to canonical English describing the concept:
@@ -118,10 +118,7 @@ Resolve it in this order:
 6. `documentation/assets/` moves to the bundle root, and any `.md` in it becomes `.txt`: every
    `.md` under `docs_dir` is a page, and a generated term list is not one.
 
-Then sweep the blast radius like any rename (§3), regenerate the allowlisted nav with
-`.agents/quenching/bin/cq knowledge nav --write`, and stage `site-source/` with `.agents/quenching/bin/cq knowledge site-source docs
-site-source --write`. The root `zensical.toml` must point `docs_dir` at `site-source`, never at the
-complete bundle.
+Then sweep the blast radius like any rename (§3).
 
 <!-- rationale -->
 
@@ -145,40 +142,19 @@ the nav like any rename (§3).
 ### 1d. Renamed backlog item — `idea` → `task`
 
 <!-- rules -->
-OKF v0.11 renamed the backlog item concept: a `backlog/*.md` carrying the legacy
-`type: idea` restamps to `type: task` (same minimal stamp; the optional
-`priority`/`tags` keys are NOT backfilled — an untriaged legacy item simply stays
-untriaged). The backlog `index.md` heading **"Developed ledger" renames to "Completed
-ledger"** with columns `Task | Outcome | Date` — **existing rows preserved** (map
-`Idea` → `Task`, `Developed into` → `Outcome`). **No GENERATED zone is installed or regenerated
-in it.** A legacy mold reference `backlog/idea.md` maps to `backlog/task.md`. This restamp applies
-**before** the hand-off in §1e, while the files are still OKF-stamped task docs.
-
-<!-- rationale -->
-§1e moves this folder into the `specs/` front, which carries no listing file at all
-(`.agents/quenching/bin/cq specs list` derives what `plans/` holds from disk), so a zone written here would be a
-listing nobody produces and nobody reads.
+OKF v0.11 renamed the backlog item concept: a `backlog/*.md` with the legacy `type: idea` is a
+task. The sweep restamps nothing there and rewrites no listing or mold (§1e).
 
 ### 1e. Backlog leaves the OKF bundle — the bundle's `backlog/` home → the `specs/` front
 
-OKF v0.13 moved parked work out of the `docs/` bundle, and it now lands in the `specs/` front as
-**specs**, not as OKF docs — `.agents/quenching/bin/cq knowledge validate` no longer scans it, and a spec carries no OKF
-`type:` at all.
+OKF v0.13 moved parked work out of the `docs/` bundle into the `specs/` front, as **specs**, which
+carry no OKF `type:`.
 
-The move is two hops, and this sweep performs only the first:
-
-1. **`/quenching-knowledge align` moves the files.** Every task doc under the bundle's
-   `backlog/*.md` moves into the **legacy `backlog/` folder inside `specs/`**,
-   applying the `idea`→`task` restamp (§1d) on the way. That folder is a staging area for hop 2,
-   not a destination. This is its **own** confirmation, blast-radius swept (§3–4): the move rewrites
-   every cross-link into that bundle `backlog/` home.
-2. **`.agents/quenching/bin/cq specs migrate` converts them.** That legacy folder is exactly the tool's input: each task
-   file becomes a **captured-stage spec** in `specs/plans/`, with its `priority` / `tags` /
-   `complexity` preserved as a line in `## Problem`. Name that second hop in the report and leave
-   it to `/quenching-specs create` — **never hand-convert a task into a spec here**, which would be
-   this sweep authoring content.
-
-After both hops, `/quenching-specs create` and `/quenching-specs triage` own that work.
+**The sweep does not move the task files.** It lists each in the report. Each becomes a spec,
+carrying its `priority`, `tags` and `complexity` in `## Problem`, only through `/quenching-specs create`, run by the person —
+**never hand-convert a task into a spec here**, which would be this sweep authoring content. A task
+file is deleted only after its spec exists and the person confirms: that deletion is its **own**
+confirmation, blast-radius swept (§3–4).
 
 ### 1f. Retired home — `decisions/` → `standards/`
 
@@ -216,14 +192,14 @@ section's own table is full of it.
 Two consequences follow, and both are load-bearing:
 
 - **A directory is not a bundle.** What identifies an OKF bundle is its **signature** — a root
-  `index.md` carrying `okf_version` — never the folder's name. `.agents/quenching/bin/cq knowledge validate` reports
+  `index.md` carrying `okf_version` — never the folder's name. `knowledge_read(verb="validate")` reports
   `not-an-okf-bundle` for a directory without it and withholds every per-file OKF verdict, so a
   target's ordinary `docs/` answers with one finding instead of one per document.
 - **Migration is often in place.** When a target's variant folder and the canonical root are the
   same `docs/`, nothing moves at the top level; the sweep restructures inside it. Do not read a
   matching name as "already migrated" — read the signature.
 
-`.agents/quenching/bin/cq knowledge validate` emits four independent findings for a target that has not run this sweep
+`knowledge_read(verb="validate")` emits four independent findings for a target that has not run this sweep
 since the rename, each looking at only its own site:
 
 | Finding | Fires when |
@@ -282,7 +258,7 @@ A migration whose blast radius reaches **product code**, or is otherwise irrever
 **distinct confirmation item** with its scope shown — never folded into a bulk "align all"
 opt-in. A rename that resolves to a code constant is a **refactor of the target's product**, not
 a docs move: alert the user, never perform it silently. **Exception — cycle-authorized runs:** a run invoked as a stage of
-`/quenching-knowledge align`'s cycle (or of `/align`) under the cycle-authorization contract
+`/quenching-align knowledge`'s cycle (or of `/quenching-align`) under the cycle-authorization contract
 ([convergence.md](.agents/quenching/references/align/convergence.md) §The cycle-authorization contract) replaces only the batch gate
 with narration — a code-coupled rename still confirms on its own, always.
 
@@ -297,7 +273,6 @@ While aligning legacy docs, migrate field names to OKF (MERGE, never clobber):
   edit, when the actor is evidenced.
 - add non-empty `type:` (from the home's vocabulary in [taxonomy.md](.agents/quenching/references/knowledge-align/taxonomy.md))
 - rename the retired type `type: guide` → `type: documentation` (§1c.)
-- rename the retired type `type: idea` → `type: task` (§1d; the files then leave the bundle per §1e)
 - rename the retired type `type: decision` → `type: standard` (§1f; stamp `authority: background`, or `current` if implemented)
 - normalize enums to canonical English (`authority: vigente` → `current`; `audience: ambos` → `both`)
 - preserve third-party keys (a legacy `status:`, OKF-consumer keys, site-generator keys)

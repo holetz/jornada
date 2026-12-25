@@ -34,6 +34,49 @@ def _first_file(directory: Path) -> Path | None:
     return None
 
 
+# The places GitHub reads a community file from, in its order of precedence.
+_GITHUB_DIRS = (".github", "", "docs")
+_TEXT = ("", ".md", ".markdown", ".mdown", ".txt", ".rst", ".adoc", ".asciidoc", ".org", ".textile",
+         ".rdoc", ".html")
+_ISSUE = (".md", ".yml", ".yaml")
+# artifact -> (directories, lower-case names, extensions). CODEOWNERS alone is read by exact name.
+COMMUNITY_FILES = {
+    "codeowners": (_GITHUB_DIRS, ("CODEOWNERS",), ("",)),
+    "conduct": (_GITHUB_DIRS, ("code_of_conduct",), _TEXT),
+    "contributing": (_GITHUB_DIRS, ("contributing",), _TEXT),
+    "support": (_GITHUB_DIRS, ("support",), _TEXT),
+    "pr-template": (_GITHUB_DIRS, ("pull_request_template",), _TEXT),
+    "issue-bug": ((".github/ISSUE_TEMPLATE",), ("bug_report",), _ISSUE),
+    "issue-feature": ((".github/ISSUE_TEMPLATE",), ("feature_request",), _ISSUE),
+    "license": (("",), ("license", "licence", "copying"), _TEXT),
+}
+def community_file(root: str | Path, artifact: str) -> str | None:
+    """The relative path of the file GitHub already reads for ``artifact``, under any of its places."""
+    if artifact not in COMMUNITY_FILES:
+        return None
+    directories, names, extensions = COMMUNITY_FILES[artifact]
+    for directory in directories:
+        try:
+            entries = sorted(os.listdir(Path(root, directory)))
+        except OSError:
+            continue
+        for entry in entries:
+            stem, extension = os.path.splitext(entry)
+            if artifact != "codeowners":
+                stem, extension = stem.lower(), extension.lower()
+            if stem in names and extension in extensions and Path(root, directory, entry).is_file():
+                return f"{directory}/{entry}" if directory else entry
+    return None
+
+
+def _community_artifact(pattern: str) -> str:
+    """The artifact whose file the evidence ``pattern`` asks for, or "" when it asks for something else."""
+    directory, _, name = pattern.rpartition("/")
+    name = name.rstrip("*").lower()
+    return next((artifact for artifact, (directories, names, _) in COMMUNITY_FILES.items()
+                 if directory in directories and name in (each.lower() for each in names)), "")
+
+
 def _match(root: Path, pattern: str) -> str | None:
     """Return the first path the pattern names under ``root``, reading as little as possible."""
     if pattern.endswith("/**"):
@@ -47,7 +90,7 @@ def _match(root: Path, pattern: str) -> str | None:
     for found in sorted(root.glob(pattern)):
         if found.is_file():
             return found.relative_to(root).as_posix()
-    return None
+    return community_file(root, _community_artifact(pattern))
 
 
 def _workflows(root: Path) -> list[Path]:
@@ -92,14 +135,38 @@ def pinned_actions(root: Path) -> dict[str, Any]:
     return {"state": "present", "evidence": [relative for relative, _ in texts]}
 
 
+def _strip_yaml_comment(line: str) -> str:
+    """The line without its YAML comment; anything ambiguous is kept, so a real trigger still matches."""
+    quote = None
+    previous = " "
+    escaped = False
+    for index, char in enumerate(line):
+        if escaped:
+            escaped = False
+        elif quote == '"' and char == "\\":
+            escaped = True
+        elif quote:
+            if char == quote and quote == "'" and line[index + 1:index + 2] == "'":
+                escaped = True
+            elif char == quote:
+                quote = None
+        elif char in "'\"" and (previous.isspace() or previous in ":[{,-"):
+            quote = char
+        elif char == "#" and previous.isspace():
+            return line[:index]
+        previous = char
+    return line
+
+
 def untrusted_trigger(root: Path) -> dict[str, Any]:
-    """No workflow runs on ``pull_request_target``."""
+    """No workflow runs on ``pull_request_target``; a YAML comment naming it is not a trigger."""
     texts, unreadable = _read_workflows(root)
     if unreadable:
         return {"state": "refused", "evidence": unreadable, "reason": "unreadable"}
     if not texts:
         return {"state": "missing", "evidence": [], "reason": "no workflow files"}
-    hazards = [relative for relative, text in texts if _PR_TARGET.search(text)]
+    hazards = [relative for relative, text in texts
+               if _PR_TARGET.search("\n".join(_strip_yaml_comment(line) for line in text.splitlines()))]
     if hazards:
         return {"state": "missing", "evidence": hazards, "reason": "pull_request_target"}
     return {"state": "present", "evidence": [relative for relative, _ in texts]}
@@ -126,8 +193,8 @@ def _requirement(root: Path, requirement: dict[str, Any]) -> dict[str, Any]:
     if probe:
         return {**result, **probe(root)}
     try:
-        matched = [found for found in (_match(root, pattern) for pattern in evidence.get("paths", []))
-                   if found]
+        found_paths = (_match(root, pattern) for pattern in evidence.get("paths", []))
+        matched = list(dict.fromkeys(filter(None, found_paths)))
     except OSError:
         return {**result, "state": "refused", "evidence": [], "reason": "unreadable"}
     return {**result, "state": "present" if matched else "missing", "evidence": matched}

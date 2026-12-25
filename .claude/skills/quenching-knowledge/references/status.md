@@ -7,7 +7,7 @@ allowed-tools: Bash(cq:*), Bash(cq.cmd:*), Read, Grep, Glob, Bash(python3:*), Ba
 **Input**: `$ARGUMENTS` (optionally a home or path to focus; omit to read the whole bundle).
 
 The **read-only** view of the `docs` front, and the honest preview of what
-`/quenching-knowledge align` would do: the plan you would be authorizing, before you authorize it.
+`/quenching-align knowledge` would do: the plan you would be authorizing, before you authorize it.
 
 The conformance codes and their severities live in
 [knowledge-align/conformance.md](.agents/quenching/references/knowledge-align/conformance.md);
@@ -18,20 +18,15 @@ the homes and the insert procedure in
 
 ## Doctrine
 
-- **Zero writes, no exceptions.** No stamp or index regeneration.
+- **Read-only.** No stamp, no index regeneration, no write of any kind; name the command that fixes what looks wrong and stop.
 - **Report in the validator's vocabulary.** Every finding carries the code
   [conformance.md](.agents/quenching/references/knowledge-align/conformance.md) defines and the command that
-  closes it. Never invent a code, never soften one, and never report a finding the sweep would not
-  raise — the value is that the two agree.
-- **Density is reported, never coded as a finding.** Empty homes, thin homes, and a one-entry
-  glossary appear as a **table of figures with no code** (§5).
-- **Distinguish "would fix" from "would only report".** Split the output the way the sweeps split
-  it: what `/quenching-knowledge align` fixes on one OK, what its later stages then drive, and what
+  closes it, and only findings the sweep would also raise: the value is that the two agree.
+- **Density is a table of figures with no code** (§5): empty homes, thin homes and a one-entry
+  glossary are figures, and resource activity is a figure, never a verdict that a doc is wrong.
+- **Split the output the way the sweeps split it:** what `/quenching-align knowledge` fixes on one OK, what its later stages then drive, and what
   neither closes because it needs a human.
-- **Cheap by construction.** One `.agents/quenching/bin/cq knowledge validate --json`, one glob, and reads of the files the report names.
-- **Never judge, never rank, never infer.** An empty home is not a defect, an unlinked glossary
-  entry is a valid permanent state, and resource activity is a figure — never a verdict that a
-  doc is wrong.
+- **Cheap by construction.** One `knowledge_read(verb="validate")`, one glob, and reads of the files the report names.
 
 ## Workflow (one read, one report)
 
@@ -43,19 +38,21 @@ config. Resolve `.agents/quenching/bin/cq knowledge` per
 never on prose.
 
 **No bundle at all** is a complete, valid answer: report that `/docs/` is absent and that
-`/quenching-knowledge align` would install it, then stop. A `/docs/` that exists without an `okf_version` root
+`/quenching-align knowledge` would install it, then stop. A `/docs/` that exists without an `okf_version` root
 `index.md` is an un-installed tree, not a broken bundle — say which.
 **Done when:** the bundle root and the checker are resolved, or their absence recorded.
 
 ### 2. Collect (read-only)
-- `.agents/quenching/bin/cq knowledge status docs --json` — the status payload, a superset of validate: `findings`, `findingCodes`, `ok`, `controls`, `density`. It is the only source of the controls report (§4 item 6) and of every conformance finding.
-- `.agents/quenching/bin/cq knowledge validate docs --activity --json` — the resource-activity figure, per doc and
+- `knowledge_read(verb="status")` — the status payload, a superset of validate: `findings`, `findingCodes`, `ok`, `controls`, `density`. It is the only source of the controls report (§4 item 6) and of every conformance finding.
+- `knowledge_read(verb="validate", activity=true, top=5)` — the resource-activity figure, only its five widest intervals (`0d` never ranks; the whole feed is ~58 kB for a few lines), per doc and
   per `resource:` entry (CLI only; per [conformance.md](.agents/quenching/references/knowledge-align/conformance.md)
   §Resource activity it emits no finding and never runs in the hook path).
 - `Glob` `/docs/**/*.md` for the density counts (the payload's `density` is not used in its place), and read `/docs/index.md`, each home's `index.md`,
   and `/docs/glossary.md`.
-- `Glob` `~/.claude/projects/<cwd>/memory/*.md` and read the root `AGENTS.md` size (and a legacy root
-  `AGENTS.md`'s when it carries more than `@AGENTS.md`) —
+- `components_read(verb="session_memory")` for the undrained memory count (exit 2 `se-no-memory` is zero; exit 1
+  `se-memory-unconfirmed` is reported as a folder to confirm, never counted; `other`, when present, is a second folder judged the
+  same way by its own `code`) and read the root `AGENTS.md` size (and a legacy root
+  `CLAUDE.md`'s when it carries more than `@AGENTS.md`) —
   the two out-of-band stores whose content the cycle would pull in.
 - `Glob` `/docs/**/log.md` — a figure for §5, never a finding. If `$ARGUMENTS` names a home or
   path, restrict the density and named document reads to that scope while keeping the validator's
@@ -84,15 +81,15 @@ One report, in this order:
 1. **Header** — the resolved bundle root, whether it is an installed OKF bundle (`okf_version` on
    the root `index.md`), and the checker's version and exit code verbatim.
 2. **Density** — the table §5 defines, *before* the findings.
-3. **Would be fixed by `/quenching-knowledge align`** — the codes
+3. **Would be fixed by `/quenching-align knowledge`** — the codes
    [cycle.md](.agents/quenching/references/knowledge-align/cycle.md)'s table marks auto-closed by
    stage 1 (`dir-no-index`, `index-broken-link`, `index-orphan`, un-stamped or mis-stamped
    frontmatter, variant folder names, prefix-clusters, non-English slugs), with counts. Name which
    would be **code-coupled** and so confirm on its own. This list is what a single OK would
    authorize.
-4. **Would then be pulled in by `/quenching-knowledge align`'s later stages** — the content they carry: undrained `~/.claude` memory files (count), durable knowledge still inlined in the harness,
+4. **Would then be pulled in by `/quenching-align knowledge`'s later stages** — the content they carry: undrained `~/.claude` memory files (count), durable knowledge still inlined in the harness,
    and terms in the bundle absent from the glossary. These are the rows the table marks auto-closed
-   by `/quenching-knowledge import-memory`, `/quenching-components harness-align` and
+   by `/quenching-knowledge import-memory`, `/quenching-align components` and
    `/quenching-knowledge glossary-backfill`.
 5. **Closed by neither** — every row the table marks **No**, each with the command that closes it:
    `resource-unresolved` and `resource-self` (→ `/quenching-knowledge add` to restamp),
@@ -103,7 +100,7 @@ One report, in this order:
 
 Close with the single most useful next command for this repo's actual state, and nothing else.
 
-**A section with nothing in it is reported as empty, never omitted.**
+A section with nothing in it is reported as empty.
 **Done when:** all six sections are reported and no file has changed.
 
 ### 5. The density table — figures, not findings
@@ -124,19 +121,14 @@ table, and give **no row a finding code**:
 **A surviving `log.md` is a figure, not a defect.** The artifact is retired: no command or
 validator code touches it. Report where it is and that keeping or deleting it is the repo's call.
 
-**Never infer a target.** There is no correct number of concept docs, no minimum glossary size and
-no ratio to hit; a bundle with four docs may be complete.
+There is no target number of concept docs and no minimum glossary size; a bundle with four docs may be complete.
 
 **Done when:** the table is reported with every home present, zeros included, and no row carries a
 code.
 
-## Invariants to never violate
+## Invariants
 
-- Never write, anywhere, for any reason. Name the command that fixes what looks wrong and stop.
-- Never report a finding with a code the validator does not define, and never state a finding the
-  sweep would not raise.
-- Never give a density figure a finding code, and never present an empty home as a defect.
-- Never call a resource-activity interval a violation or fold it into the must-fix set.
-- Never report a bundle as conformant on a run where the checker could not be resolved.
-- Never fan out sub-agents, and never hand this command file `context: fork` when it is invoked as a
-  sweep's preview — the report has to land in the conversation where the OK will be given.
+- A resource-activity interval is reported as a figure, never folded into the must-fix set.
+- A run where the checker could not be resolved reports the bundle as unverified, never conformant.
+- Run the sweep in this session, without sub-agents: the report has to land in the conversation where
+  the OK will be given.

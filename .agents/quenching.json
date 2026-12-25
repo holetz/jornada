@@ -8,25 +8,6 @@
       "maxLaunches": 40,
       "livenessMinutes": 20
     },
-    "codex": {
-      "crossReview": "off",
-      "maxUsedPercent": {
-        "primary": 80,
-        "secondary": 90
-      },
-      "timeoutSeconds": 900,
-      "model": "gpt-6-astra",
-      "executor": {
-        "enabled": false,
-        "modelSmall": "gpt-6.1-sol",
-        "modelVerified": "gpt-6.1-sol",
-        "modelSmallTier": "gpt-6-luna",
-        "reasoningEffort": "medium",
-        "maxTaskTokens": 20000,
-        "reservePercent": 10,
-        "stopLossPercent": 15
-      }
-    },
     "contextBudgets": {
       "main": 200000,
       "worker": 100000,
@@ -62,11 +43,6 @@
     }
   },
   "specs": {
-    "chat": {
-      "model": "sonnet",
-      "budgetUsd": 0.5,
-      "timeoutSeconds": 300.0
-    },
     "workItemTypes": {
       "epic": {
         "description": "Groups specs into dependency waves; the record of one round of work."

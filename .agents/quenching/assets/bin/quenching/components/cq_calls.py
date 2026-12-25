@@ -18,6 +18,16 @@ never checked, because prose abbreviates them.
 THE GLOBAL OPTION BEFORE THE PILLAR IS READ. `cq --root "$TARGET_ROOT" proof doctor` is the form a
 third of the delivery commands use (measured on the corpus when this module was written), so the
 extractor skips the top-level parser's `--root <value>` before it reads the pillar.
+
+AN UNKNOWN PILLAR IS AN UNKNOWN VERB OF `cq`. A first word that is neither a pillar nor one of the
+commands the launcher answers before its parser (`deploy`, `doctor`, `modules`) is reported, never
+skipped: `cq session context` fails at argparse just like `cq specs shw`.
+
+A PILLAR OF A MODULE THIS TARGET DID NOT DEPLOY HAS NO PARSER TO ASK. The call is
+reported as unchecked, never as wrong. What decides is the package's source where the import would
+look for it, not the launcher's `present`: that one also asks for a `VERSION` at the root, and a tree
+without it (the fixture of `citation-check.sh`) still has every parser. An installed pillar that
+fails to import still raises.
 """
 from __future__ import annotations
 
@@ -31,6 +41,8 @@ import re
 import shlex
 from typing import NamedTuple
 
+import quenching
+
 NEGATION_RE = re.compile(r"\b(?:never|do not|don't|does not|doesn't|cannot|can't|skips?|without|nunca|não|nao)\b", re.IGNORECASE)
 _CLAUSE_END_RE = re.compile(r"[;:,]|\.(?=\s|$)")
 _ABBREV_RE = re.compile(r",?\s*\b(?:e\.g\.|i\.e\.)(?=\s|,|$),?", re.IGNORECASE)
@@ -42,6 +54,8 @@ _SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\s\|\s)\s*")
 _INLINE_RE = re.compile(r"`([^`\n]+)`")
 _BIN_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 _WRAPPERS = ("python3", "python", "sudo", "exec")
+# Answered by `assets/bin/cq` `main()` before its pillar parser, so they are no pillar of `PILLARS`.
+_LAUNCHER_COMMANDS = frozenset({"deploy", "doctor", "modules"})
 
 
 class Call(NamedTuple):
@@ -50,13 +64,17 @@ class Call(NamedTuple):
     args: list[str]
     text: str
     inline: bool
+    typed: str = ""  # the line or code span character by character, on the call that opens it
+    bare: bool = False  # the body typed the binary alone, and the line starts with it
 
 
 class CqIssue(NamedTuple):
     line: int
-    kind: str  # "unknown-verb" | "flag"
+    kind: str  # "unknown-verb" | "flag" | "module-absent"
     call: str
     detail: str
+    pillar: str = ""
+    module: str = ""
 
 
 def _is_placeholder(token: str) -> bool:
@@ -80,8 +98,9 @@ def _binary_of(token: str, binaries: tuple[str, ...]) -> str | None:
 
 def _calls_in(text: str, lineno: int, binaries: tuple[str, ...], inline: bool) -> list[Call]:
     out: list[Call] = []
-    for part in _SPLIT_RE.split(text.strip()):
-        part = part.strip().lstrip("$ ").strip()
+    for position, part in enumerate(_SPLIT_RE.split(text.strip())):
+        raw = part.strip()
+        part = raw.lstrip("$ ").strip()
         if not part:
             continue
         try:
@@ -104,7 +123,9 @@ def _calls_in(text: str, lineno: int, binaries: tuple[str, ...], inline: bool) -
             if token:
                 args.append(token)
         if args:
-            out.append(Call(lineno, binary, args, " ".join([binary, *args]), inline))
+            bare = raw.split()[0] == binary and text.strip().startswith(binary + " ")
+            out.append(Call(lineno, binary, args, " ".join([binary, *args]), inline,
+                            "" if position else text, bare))
     return out
 
 
@@ -132,7 +153,7 @@ def extract_calls(body: str, binaries: tuple[str, ...] = ("cq",)) -> list[Call]:
             continue
         if fenced and pending:
             lineno, stripped = pending[0], pending[1] + " " + stripped
-            line = stripped
+            line = " " + stripped  # joined, so no longer the text the body typed
             pending = None
         if not stripped:
             carried = ""
@@ -141,7 +162,7 @@ def extract_calls(body: str, binaries: tuple[str, ...] = ("cq",)) -> list[Call]:
             if stripped.endswith("\\"):
                 pending = (lineno, stripped[:-1].rstrip())
             elif not stripped.startswith("#"):
-                out.extend(_calls_in(stripped, lineno, binaries, False))
+                out.extend(_calls_in(line, lineno, binaries, False))
             continue
         for found in _INLINE_RE.finditer(line):
             if not _negated(line, found.start(), carried):
@@ -151,13 +172,28 @@ def extract_calls(body: str, binaries: tuple[str, ...] = ("cq",)) -> list[Call]:
 
 
 @functools.lru_cache(maxsize=1)
-def _pillar_modules() -> tuple[dict[str, str], argparse.ArgumentParser]:
+def _launcher():
     path = os.path.join(_BIN_DIR, "cq")
     loader = importlib.machinery.SourceFileLoader("cq_entry", path)
     spec = importlib.util.spec_from_loader("cq_entry", loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
+    return module
+
+
+@functools.lru_cache(maxsize=1)
+def _pillar_modules() -> tuple[dict[str, str], argparse.ArgumentParser]:
+    module = _launcher()
     return {name: pillar.module for name, pillar in module.PILLARS.items()}, module.build_parser()
+
+
+@functools.lru_cache(maxsize=None)
+def _absent_module(pillar: str) -> str | None:
+    """The module that carries `pillar` when this installation did not deploy it, else None."""
+    launcher = _launcher()
+    if any(launcher._carries_source(os.path.join(root, pillar)) for root in quenching.__path__):
+        return None
+    return launcher.module_owners().get(pillar, "?")
 
 
 @functools.lru_cache(maxsize=None)
@@ -230,18 +266,37 @@ def _check(parser: argparse.ArgumentParser, tokens: list[str], call: Call,
 
 
 def check_cq_calls(body: str) -> list[CqIssue]:
-    """Each `cq` call in `body` that no real parser would accept."""
+    """Each `cq` call in `body` that no real parser would accept, or that none here can check."""
     issues: list[CqIssue] = []
     pillars, top = _pillar_modules()
     for call in extract_calls(body, ("cq",)):
         tokens = list(call.args)
+        rooted = False
         while tokens and tokens[0].startswith("-"):
             action = _option(top, tokens[0])
             if action is None or action.nargs == 0:
                 tokens = []
                 break
             tokens = tokens[1 if "=" in tokens[0] else 2:]
-        if not tokens or tokens[0] not in pillars:
+            rooted = True
+        if rooted and tokens and tokens[0] == "modules":
+            # The launcher answers `modules` only at index 0 (`assets/bin/cq` `main()`).
+            issues.append(CqIssue(call.line, "unknown-verb", call.text,
+                                  "`modules` is answered only as the first word of `cq`; "
+                                  "the launcher refuses it after a global option"))
+            continue
+        if not tokens or tokens[0] in _LAUNCHER_COMMANDS or _is_placeholder(tokens[0]):
+            continue
+        if tokens[0] not in pillars:
+            known = ", ".join(sorted({*pillars, *_LAUNCHER_COMMANDS}))
+            issues.append(CqIssue(call.line, "unknown-verb", call.text,
+                                  f"`{tokens[0]}` is not a verb of `cq` (known: {known})"))
+            continue
+        module = _absent_module(tokens[0])
+        if module:
+            issues.append(CqIssue(call.line, "module-absent", call.text,
+                                  f"`{tokens[0]}` belongs to module `{module}`, which is not installed",
+                                  tokens[0], module))
             continue
         issues.extend(_check(_pillar_parser(tokens[0]), tokens[1:], call, f"cq {tokens[0]}"))
     return issues

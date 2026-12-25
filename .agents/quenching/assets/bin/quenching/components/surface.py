@@ -34,7 +34,8 @@ import re
 
 from quenching.common.deploy import generated_for_skills_dir
 from quenching.common.frontmatter import frontmatter_anomalies, parse_frontmatter
-from quenching.common.io import read_text
+from quenching.common.io import NotUtf8, read_text, read_utf8
+from quenching.common.output import finding
 from quenching.components.hooks import parse_frontmatter_hooks
 
 COMMANDS_DIR = "commands"
@@ -75,6 +76,24 @@ def rel(path: str, base: str) -> str:
         return path.replace(os.sep, "/")
 
 
+def not_utf8(path: str) -> bool:
+    """A file that exists and is not UTF-8. `read_text` reads it as "", so a check that judges
+    that text would approve what it never read; absent or unopenable is not this case."""
+    try:
+        read_utf8(path)
+    except NotUtf8:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def unreadable_finding(shown: str, command: str = SURFACE_MISSING) -> dict:
+    """`sk-unreadable`: the one finding a file `not_utf8` names gets, instead of any about its text."""
+    return finding("sk-unreadable", "error", f"{shown} is not UTF-8, so none of its text was checked",
+                   command=command, path=shown, remedy="save the file as UTF-8")
+
+
 def body_after_frontmatter(text: str) -> str:
     if not text.startswith(FRONTMATTER_FENCE):
         return text
@@ -105,7 +124,18 @@ def find_surface_root(root_arg: str | None) -> str:
     `.claude/commands/`, which wins over a bare `commands/` at the same level, so a repo root
     carrying a target surface and a packaged plugin resolves to the target's."""
     if root_arg:
-        return os.path.abspath(root_arg)
+        # A `--root` names a repository root or the surface itself, resolved in the same
+        # order as the walk below: the target's own `.agents/skills`, then `.claude/commands`,
+        # then a bare `commands/` beside it (a packaged plugin); else the path unchanged,
+        # which reports `missing`.
+        top = os.path.abspath(root_arg)
+        if generic_surface(os.path.join(top, AGENTS_DIR)):
+            return os.path.join(top, AGENTS_DIR)
+        if os.path.isdir(os.path.join(top, CLAUDE_DIR, COMMANDS_DIR)):
+            return os.path.join(top, CLAUDE_DIR)
+        if os.path.isdir(os.path.join(top, COMMANDS_DIR)):
+            return top
+        return top
     env = os.environ.get("SKILLS_ROOT")
     if env:
         return os.path.abspath(env)

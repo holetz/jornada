@@ -22,8 +22,10 @@ PARSE HONESTY (per-doc; WARN — this checker naming its own misread)
 from __future__ import annotations
 
 import re
+import unicodedata
 
-from quenching.common.frontmatter import frontmatter_anomalies, frontmatter_block, parse_frontmatter
+from quenching.common.frontmatter import (frontmatter_anomalies, frontmatter_block,
+                                          is_list_item, parse_frontmatter, split_key)
 from quenching.knowledge.schema import (
     ACTOR_RE,
     ISO_DATETIME,
@@ -49,19 +51,19 @@ def _strict_yaml_findings(text: str) -> list[tuple[str, str, str]]:
     """Top-level plain scalars a strict YAML loader rejects, which this tolerant parser reads.
 
     Stdlib-only heuristic: a plain scalar containing `: ` (or ending in `:`), or opening with a
-    reserved indicator, is not valid YAML — zensical's strict loader fails the whole build on it."""
+    reserved indicator, is not valid YAML — a strict loader fails on it."""
     out: list[tuple[str, str, str]] = []
     block = text.split("\n---", 1)[0].splitlines()[1:]
     for line in block:
-        if not line or line[0] in " \t#" or ":" not in line:
+        found = split_key(line)
+        if not found:
             continue
-        key, _, val = line.partition(":")
-        val = val.strip()
+        key, val = found[0], found[1].strip()
         if not val or val[0] in _YAML_PLAIN_OPENERS:
             continue
         if val.startswith(_YAML_INDICATOR_STARTS) or ": " in val or val.endswith(":"):
             out.append(("ERROR", "frontmatter-not-yaml",
-                        f"`{key.strip()}` is an unquoted value strict YAML rejects (`: ` inside it, or it "
+                        f"`{key}` is an unquoted value strict YAML rejects (`: ` inside it, or it "
                         "opens with a reserved character) — wrap the value in double quotes"))
     return out
 
@@ -87,13 +89,39 @@ def _scalar(value: str) -> str:
     return value
 
 
+def _split_flow(inner: str) -> list[str]:
+    """Split the inside of a YAML flow collection on its top-level commas only.
+
+    A comma nested in `{…}` or `[…]`, or inside a quoted scalar, belongs to its item.
+    """
+    parts: list[str] = []
+    depth = 0
+    quote = ""
+    start = 0
+    for i, ch in enumerate(inner):
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch in "{[":
+            depth += 1
+        elif ch in "}]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(inner[start:i])
+            start = i + 1
+    parts.append(inner[start:])
+    return parts
+
+
 def _flow_map(value: str) -> dict | None:
     """A `{ k: v, ... }` flow map as a dict, or None when the text is not one."""
     value = value.strip()
     if not (value.startswith("{") and value.endswith("}")):
         return None
     out: dict = {}
-    for part in value[1:-1].split(","):
+    for part in _split_flow(value[1:-1]):
         if ":" in part:
             key, _, val = part.partition(":")
             out[_scalar(key)] = _scalar(val)
@@ -115,12 +143,10 @@ def _read_mapping_list(text: str, key: str) -> list[dict] | None:
         return None
     start = None
     for i, raw in enumerate(body):
-        if raw[:1] in (" ", "\t") or ":" not in raw:
-            continue
-        name, _, value = raw.partition(":")
-        if name.strip() == key:
+        found = split_key(raw)
+        if found and found[0] == key:
             start = i
-            inline = value.strip()
+            inline = found[1].strip()
             break
     if start is None:
         return None
@@ -128,7 +154,9 @@ def _read_mapping_list(text: str, key: str) -> list[dict] | None:
         if not (inline.startswith("[") and inline.endswith("]")):
             return None
         items: list[dict] = []
-        for part in inline[1:-1].split(","):
+        for part in _split_flow(inline[1:-1]):
+            if not part.strip():
+                continue
             mapped = _flow_map(part)
             if mapped is None:
                 return None
@@ -144,14 +172,14 @@ def _read_mapping_list(text: str, key: str) -> list[dict] | None:
         if not raw.strip() or raw.lstrip().startswith("#"):
             j += 1
             continue
-        if raw[:1] not in (" ", "\t"):
+        if raw[:1] not in (" ", "\t") and not is_list_item(raw):
             break
         indent = len(raw) - len(raw.lstrip())
         stripped = raw.strip()
-        if stripped.startswith("- "):
+        if is_list_item(stripped) and stripped != "-":
             if current is not None:
                 items.append(current)
-            content = stripped[2:].strip()
+            content = stripped[1:].strip()
             mapped = _flow_map(content)
             if mapped is not None:
                 current = mapped
@@ -381,12 +409,17 @@ def check_concept(text: str) -> list[tuple[str, str, str]]:
     return out
 
 
-GLOSSARY_ENTRY_RE = re.compile(r"^- (?:\[)?\*\*(.+?)\*\*")
+# Entries open with `- ` or `* ` (the published skeleton writes `* `); the term is bold,
+# bold inside a link, or a plain link (`* [Term](path.md) —`).
+GLOSSARY_ENTRY_RE = re.compile(r"^[-*] (?:\[?\*\*(.+?)\*\*|\[([^\]]+)\]\()")
 GLOSSARY_MAX_WORDS = 70
 
 
 def _glossary_key(term: str) -> str:
-    return re.sub(r"[^a-z0-9 ]", "", term.casefold())
+    """Sort and duplicate key: an accented letter counts as its base letter."""
+    decomposed = unicodedata.normalize("NFKD", term.casefold())
+    base = "".join(c for c in decomposed if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9 ]", "", base)
 
 
 def check_glossary(text: str) -> list[tuple[str, str, str]]:
@@ -398,14 +431,14 @@ def check_glossary(text: str) -> list[tuple[str, str, str]]:
         return out
     end = text.find("\n## ", start + 4)
     body = text[start:end if end != -1 else len(text)]
-    entries = re.split(r"\n(?=- )", body)[1:]
+    entries = re.split(r"\n(?=[-*] )", body)[1:]
     seen: set[str] = set()
     prev = ""
     for entry in entries:
         m = GLOSSARY_ENTRY_RE.match(entry)
         if not m:
             continue
-        term = m.group(1)
+        term = m.group(1) or m.group(2)
         key = _glossary_key(term)
         if key in seen:
             out.append(("WARN", "glossary-duplicate", f"term `{term}` is defined more than once"))
@@ -489,7 +522,7 @@ def check_okf_signature(has_root_index: bool, has_okf_version: bool,
     missing = "has no `index.md`" if not has_root_index else "`index.md` declares no `okf_version`"
     return [("ERROR", root_rel, "not-an-okf-bundle",
              f"`{root_rel}/` {missing} — it is a directory, not an OKF bundle; "
-             f"`/quenching-knowledge align` converts one, and per-file OKF findings are "
+             f"`/quenching-align knowledge` converts one, and per-file OKF findings are "
              f"withheld until it does")]
 
 

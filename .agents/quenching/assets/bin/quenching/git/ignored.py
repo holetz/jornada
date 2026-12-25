@@ -9,68 +9,110 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import posixpath
+import re
 import stat
 
 from quenching.common.config import namespace
-from quenching.common.git import _git_run
+from quenching.common.git import _ESCAPES, _git_run
 from quenching.git.audit import SAFE
+from quenching.common.links import _is_link  # noqa: F401  — re-exported: its readers import it from here
 
 DEFAULT_REGENERABLE = (
     ".venv", "venv", "__pycache__", "*.py[cod]", ".pytest_cache", ".ruff_cache",
     ".mypy_cache", ".pyright", ".tox", ".nox", "htmlcov", ".coverage", ".coverage.*",
     "*.egg-info", ".eggs", "pip-wheel-metadata", ".cache", ".ipynb_checkpoints",
     ".hypothesis", "node_modules",
+    ".quenching/git-base-cache.json", ".quenching/git-ci-cache.json",
+    # The gate's own directory: `scripts/verify_repo.sh` rewrites `record.json` on every run, and
+    # the logs and repro scripts a verification leaves beside it are output, not work (spec 2348).
+    ".quenching/gate/",
+    # `cq deploy --write` regenerates the per-user bootstrap here on every run (deploy/bootstrap.py).
+    ".quenching/bootstrap",
 )
 
 
-def _is_link(path: str) -> bool:
-    """A symlink, or on Windows a directory junction (a reparse point `islink` misses before 3.12)."""
-    if os.path.islink(path):
-        return True
-    isjunction = getattr(os.path, "isjunction", None)
-    if isjunction is not None:
-        return isjunction(path)
-    try:
-        attrs = getattr(os.lstat(path), "st_file_attributes", 0)
-    except OSError:
-        return False
-    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+def _declared_rule(value: str) -> str | None:
+    """One declared entry in canonical form, its leading and trailing slash kept, or None.
+
+    A leading `/` is the gitignore anchor, not an absolute path; an entry carrying `..`, a drive
+    or nothing but slashes is dropped."""
+    value = value.strip()
+    body = value.replace("\\", "/").strip("/")
+    if not body or ".." in body.split("/") or os.path.isabs(body) or os.path.splitdrive(body)[0]:
+        return None
+    lead = "/" if value.startswith(("/", "\\")) else ""
+    trail = "/" if value.endswith(("/", "\\")) else ""
+    return lead + os.path.normpath(body) + trail
 
 
 def declared_regenerable(config: dict) -> list[str]:
-    """The built-in list followed by `shared.regenerablePaths`, each entry relative and without `..`.
+    """The built-in list followed by `shared.regenerablePaths`, each entry repo-relative.
 
     A declaration adds to the defaults; an absent, malformed or empty list never removes one."""
     values = namespace(config, "shared").get("regenerablePaths")
     rules = list(DEFAULT_REGENERABLE)
     if not isinstance(values, list):
         return rules
-    return rules + [
-        os.path.normpath(v.strip()) + ("/" if v.strip().endswith("/") else "")
-        for v in values if isinstance(v, str) and v.strip()
-        and not os.path.isabs(v.strip()) and ".." not in v.strip().split("/")
-    ]
+    declared = (_declared_rule(v) for v in values if isinstance(v, str) and v.strip())
+    return rules + [rule for rule in declared if rule]
+
+
+def _parts(path: str) -> list[str]:
+    return posixpath.normpath(path.replace("\\", "/").strip("/")).split("/")
+
+
+def literal(name: str) -> str:
+    """`name` as `is_regenerable` must read it. The rules read `\\` as a separator (Windows); on
+    POSIX it is a character of the name, and the file `node_modules\\x` is nobody's cache."""
+    return name if os.sep == "\\" else name.replace("\\", "\0")
 
 
 def is_regenerable(entry: str, rules: list[str]) -> bool:
-    """Whether an ignored entry is covered by one of `rules`.
+    """Whether an ignored entry is covered by one of `rules`, with gitignore's slash semantics.
 
-    An entry without a slash names a component at any depth and a `*` in it matches with
-    `fnmatch` (`*.egg-info`, `*.py[cod]`); an entry with a slash, inner or trailing, is anchored
-    at the repository root — literal, itself or anything under it."""
-    parts = os.path.normpath(entry.rstrip("/")).split(os.sep)
+    A leading or inner slash anchors the rule at the repository root, literal — itself or
+    anything under it (`/data/`, `output/data`). Without one the rule names a component at any
+    depth, and a `*` in it matches with `fnmatch` (`*.egg-info`, `*.py[cod]`). A trailing slash
+    only restricts the rule to directories: a non-final component of the entry, or its final one
+    when the entry itself ends in `/` (git reports a directory that way), so `.databricks/`
+    covers `databricks/.databricks/` and never a file named `.databricks`.
+
+    Both sides are compared in `/` form: git reports `/` on every platform, while a walked path
+    and a `normpath`-ed declaration carry `\\` on Windows."""
+    parts = _parts(entry)
+    entry_is_dir = entry.replace("\\", "/").endswith("/")
     for rule in rules:
-        if os.sep in rule:
-            anchored = rule.rstrip(os.sep)
-            width = len(anchored.split(os.sep))
-            if os.sep.join(parts[:width]) == anchored:
+        rule = rule.replace("\\", "/")
+        body = rule.strip("/")
+        dironly = rule.endswith("/")
+        if rule.startswith("/") or "/" in body:
+            anchored = _parts(body)
+            if parts[:len(anchored)] == anchored and (
+                    not dironly or len(parts) > len(anchored) or entry_is_dir):
                 return True
-        elif "*" in rule:
-            if any(fnmatch.fnmatch(part, rule) for part in parts):
+            continue
+        last = len(parts) - 1
+        for index, part in enumerate(parts):
+            if dironly and index == last and not entry_is_dir:
+                continue
+            if fnmatch.fnmatch(part, body) if "*" in body else part == body:
                 return True
-        elif rule in parts:
-            return True
     return False
+
+
+def _unquoted(entry: str) -> str:
+    """A porcelain path without git's quotes: `"decis\\303\\243o/"` is `decisão/`. One that is not
+    UTF-8 stays quoted."""
+    if not (len(entry) > 1 and entry[0] == entry[-1] == '"'):
+        return entry
+    named = {char.encode(): bytes([byte]) for byte, char in _ESCAPES.items()}
+    raw = re.sub(rb'\\([0-7]{3}|.)', lambda m: named.get(m[1]) or bytes([int(m[1], 8)]),
+                 entry[1:-1].encode("utf-8"))
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return entry
 
 
 def ignored_entries(path: str) -> list[str] | None:
@@ -84,8 +126,48 @@ def ignored_entries(path: str) -> list[str] | None:
                                "--untracked-files=normal", "--ignored=matching")
     if code != 0:
         return None
-    entries = [line[3:] for line in out.splitlines() if line.startswith("!! ")]
+    entries = [_unquoted(line[3:]) for line in out.split("\n") if line.startswith("!! ")]
     return [e for e in entries if not _is_link(os.path.join(path, e.rstrip("/")))]
+
+
+def _read_bytes(path: str) -> bytes | None:
+    """The file's bytes, or None when it cannot be read."""
+    try:
+        with open(path, "rb") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+_GATE_OUTPUT = ("gate*.log", "gate*.exit")
+
+
+def _is_gate_log(entry: str) -> bool:
+    """Whether `entry` is a gate log straight under the root `.quenching/` — `gate.log`,
+    `gate-<id>.log` — the output of a verification already run (spec 2348), or the exit file a
+    detached gate writes beside it, `gate-<id>.exit` (spec 2412).
+
+    A glob the anchored rules cannot express: they stay literal by contract, so the patterns
+    live here instead of widening `shared.regenerablePaths`."""
+    parts = _parts(entry)
+    return (len(parts) == 2 and parts[0] == ".quenching"
+            and any(fnmatch.fnmatch(parts[1], glob) for glob in _GATE_OUTPUT))
+
+
+def _is_workspace_seed(path: str, entry: str) -> bool:
+    """Whether `entry` is a root `.vscode/settings.json` or `.vscode/tasks.json` byte-identical
+    (CRLF read as LF) to the seed `cq deploy` writes — the deploy recreates it, so nothing is lost.
+
+    Any edit makes it the human's file again; a seed of an older release that differs from the
+    current one stays unrecognized too, which only keeps a slot held (spec 2347)."""
+    from quenching.common import workspace  # noqa: PLC0415 — only the two seed names pay for it
+
+    seeds = {workspace.PATH: workspace.snippet, workspace.TASKS_PATH: workspace.tasks_snippet}
+    seed = seeds.get(entry.replace("\\", "/"))
+    if seed is None:
+        return False
+    content = _read_bytes(os.path.join(path, entry))
+    return content is not None and content.replace(b"\r\n", b"\n") == seed().encode("utf-8")
 
 
 def classify(path: str, entries: list[str], rules: list[str]) -> tuple[list[str], list[str]]:
@@ -93,10 +175,18 @@ def classify(path: str, entries: list[str], rules: list[str]) -> tuple[list[str]
 
     A wholly ignored directory is opened to its files, so a cache inside a directory nobody
     declared — `output/.coverage` — is reported as regenerable instead of vanishing from both
-    lists, and an unrecognized file inside it is named by its own path."""
+    lists, and an unrecognized file inside it is named by its own path. A workspace seed the
+    deploy writes, still intact, is regenerable too (`_is_workspace_seed`), and so is a root gate log
+    (`_is_gate_log`)."""
     regenerable, unrecognized = [], []
+
+    def covered(name: str) -> bool:
+        name = literal(name)
+        return (is_regenerable(name, rules) or _is_gate_log(name)
+                or _is_workspace_seed(path, name))
+
     for entry in entries:
-        if is_regenerable(entry, rules):
+        if is_regenerable(literal(entry), rules):
             regenerable.append(entry)
         elif entry.endswith("/"):
             walked = list(os.walk(os.path.join(path, entry)))
@@ -106,13 +196,15 @@ def classify(path: str, entries: list[str], rules: list[str]) -> tuple[list[str]
                 # No file to lose: the directory is regenerable when every empty leaf it holds is
                 # (`.quenching/` holding only an emptied `.quenching/coverage`); an empty unknown
                 # directory is still a leaf nobody declared.
-                leaves = [os.path.relpath(root, path) for root, dirs, _names in walked if not dirs]
-                covered = bool(leaves) and all(is_regenerable(leaf, rules) for leaf in leaves)
-                (regenerable if covered else unrecognized).append(entry)
+                # Each leaf is a directory, so it carries the trailing `/` a `dir/` rule needs.
+                leaves = [os.path.relpath(root, path) + "/" for root, dirs, _names in walked
+                          if not dirs]
+                empty = bool(leaves) and all(is_regenerable(literal(leaf), rules) for leaf in leaves)
+                (regenerable if empty else unrecognized).append(entry)
             for name in files:
-                (regenerable if is_regenerable(name, rules) else unrecognized).append(name)
+                (regenerable if covered(name) else unrecognized).append(name)
         else:
-            unrecognized.append(entry)
+            (regenerable if covered(entry) else unrecognized).append(entry)
     return regenerable, unrecognized
 
 
